@@ -1,5 +1,4 @@
 use crate::domain::{Phase, ProcessSuggestion, Settings, Shortcut, process_name, validate_port};
-use std::path::PathBuf;
 
 #[derive(Clone)]
 pub struct View {
@@ -14,6 +13,7 @@ pub struct View {
     pub error_text: String,
     pub recovery_reason: String,
     pub recognized_text: String,
+    pub clipboard_only: bool,
 }
 
 pub enum Command {
@@ -23,17 +23,23 @@ pub enum Command {
     SettingsFailed(String),
     Toggle,
     Cancel,
-    RecordingStarted,
-    AudioReady(PathBuf),
+    RecordingStarted(bool),
+    AudioFinished,
     Progress(String),
     Loaded(String),
     Recognized(String),
+    Partial(String),
     Failed {
         message: String,
         model: bool,
+        inserted: usize,
     },
     Pasted,
-    PasteFailed(String),
+    Copied,
+    PasteFailed {
+        reason: String,
+        remaining: String,
+    },
     Port(String),
     Process(String),
     SearchProcesses(String),
@@ -57,8 +63,9 @@ pub enum Effect {
     StartRecording,
     FinishRecording,
     CancelRecording,
-    Recognize(PathBuf),
+    FinishStream,
     PasteText,
+    CopyText,
     LoadModels,
     ReleasePort(u16),
     StopProcess(String),
@@ -100,6 +107,7 @@ impl Controller {
                 error_text: String::new(),
                 recovery_reason: String::new(),
                 recognized_text: String::new(),
+                clipboard_only: false,
             },
             model_ready: false,
             device: String::new(),
@@ -148,6 +156,7 @@ impl Controller {
                 Phase::Idle => {
                     self.view.phase = Phase::Recording;
                     self.view.recognized_text.clear();
+                    self.view.clipboard_only = false;
                     return vec![Effect::StartRecording];
                 }
                 Phase::Recording => {
@@ -163,18 +172,24 @@ impl Controller {
                 }
                 _ => {}
             },
-            RecordingStarted if self.view.phase == Phase::Recording => {
-                self.view.status = "Идёт запись. Нажмите сочетание повторно для завершения.".into();
+            RecordingStarted(clipboard_only) if self.view.phase == Phase::Recording => {
+                self.view.clipboard_only = clipboard_only;
+                self.view.status = if clipboard_only {
+                    "Идёт запись в буфер обмена. Нажмите сочетание повторно для завершения."
+                } else {
+                    "Идёт запись. Текст появляется в выбранном поле."
+                }
+                .into();
                 return vec![Effect::HideWindows, Effect::ShowOverlay];
             }
             Cancel if self.view.phase == Phase::Recording => {
                 self.idle();
                 return vec![Effect::CancelRecording, Effect::HideOverlay];
             }
-            AudioReady(path) if matches!(self.view.phase, Phase::Recording | Phase::Processing) => {
+            AudioFinished if matches!(self.view.phase, Phase::Recording | Phase::Processing) => {
                 self.view.phase = Phase::Processing;
-                self.view.status = "VoxLock: выделение голоса…".into();
-                return vec![Effect::Recognize(path)];
+                self.view.status = "Дописываем последние слова…".into();
+                return vec![Effect::FinishStream];
             }
             Progress(text) => self.view.status = text,
             Loaded(device) => {
@@ -183,6 +198,14 @@ impl Controller {
                 if self.view.phase == Phase::Loading {
                     self.idle();
                 }
+            }
+            Partial(text) if matches!(self.view.phase, Phase::Recording | Phase::Processing) => {
+                self.view.recognized_text = text;
+                return if self.view.clipboard_only {
+                    vec![]
+                } else {
+                    vec![Effect::PasteText]
+                };
             }
             Recognized(text) if self.view.phase == Phase::Processing => {
                 if text.trim().is_empty() {
@@ -196,29 +219,69 @@ impl Controller {
                 }
                 self.view.recognized_text = text;
                 self.view.phase = Phase::Pasting;
-                self.view.status = "Вставка текста…".into();
-                return vec![Effect::PasteText];
+                self.view.status = if self.view.clipboard_only {
+                    "Копирование в буфер обмена…"
+                } else {
+                    "Вставка текста…"
+                }
+                .into();
+                return vec![if self.view.clipboard_only {
+                    Effect::CopyText
+                } else {
+                    Effect::PasteText
+                }];
+            }
+            Copied if self.view.phase == Phase::Pasting => {
+                self.view.recognized_text.clear();
+                self.idle();
+                self.view.status = "Текст скопирован в буфер обмена".into();
+                return vec![Effect::HideOverlay];
             }
             Pasted if self.view.phase == Phase::Pasting => {
                 self.view.recognized_text.clear();
                 self.idle();
                 return vec![Effect::HideOverlay];
             }
-            PasteFailed(reason) if self.view.phase == Phase::Pasting => {
+            PasteFailed { reason, remaining }
+                if matches!(
+                    self.view.phase,
+                    Phase::Recording | Phase::Processing | Phase::Pasting
+                ) =>
+            {
                 self.view.phase = Phase::Recovery;
                 self.view.recovery_reason = reason;
-                return vec![Effect::HideOverlay, Effect::ShowRecovery];
+                self.view.recognized_text = remaining;
+                return vec![
+                    Effect::CancelRecording,
+                    Effect::HideOverlay,
+                    Effect::ShowRecovery,
+                ];
             }
-            Failed { message, model } => {
+            Failed {
+                message,
+                model,
+                inserted,
+            } => {
                 if model {
                     self.model_ready = false;
                 }
-                if matches!(self.view.phase, Phase::Recovery | Phase::Pasting)
-                    && !self.view.recognized_text.is_empty()
+                if self.view.phase != Phase::Recovery {
+                    self.view.recognized_text = self
+                        .view
+                        .recognized_text
+                        .get(inserted..)
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+                if matches!(
+                    self.view.phase,
+                    Phase::Recovery | Phase::Pasting | Phase::Recording | Phase::Processing
+                ) && !self.view.recognized_text.is_empty()
                 {
                     self.view.phase = Phase::Recovery;
-                    self.view.recovery_reason =
-                        format!("{message}\nРаспознанный текст можно скопировать ниже.");
+                    self.view.recovery_reason = format!(
+                        "{message}\nНиже только ещё не введённый текст; запись остановлена."
+                    );
                     return vec![
                         Effect::CancelRecording,
                         Effect::HideOverlay,
@@ -345,11 +408,78 @@ mod tests {
         app
     }
     #[test]
+    fn no_field_records_without_live_input_and_copies_the_complete_final_result() {
+        let mut app = ready();
+        assert_eq!(app.dispatch(Command::Toggle), vec![Effect::StartRecording]);
+        app.dispatch(Command::RecordingStarted(true));
+        assert!(app.view.clipboard_only);
+        assert!(
+            app.dispatch(Command::Partial("Первый фрагмент".into()))
+                .is_empty()
+        );
+        assert_eq!(app.view.phase, Phase::Recording);
+        app.dispatch(Command::Toggle);
+        assert_eq!(
+            app.dispatch(Command::Recognized("Первый фрагмент. Финал.".into())),
+            vec![Effect::CopyText]
+        );
+        assert_eq!(app.dispatch(Command::Copied), vec![Effect::HideOverlay]);
+        assert_eq!(app.view.phase, Phase::Idle);
+        assert!(app.view.recognized_text.is_empty());
+    }
+    #[test]
+    fn new_recording_with_a_field_restores_live_input_after_clipboard_mode() {
+        let mut app = ready();
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::RecordingStarted(true));
+        app.dispatch(Command::Cancel);
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::RecordingStarted(false));
+        assert!(!app.view.clipboard_only);
+        assert_eq!(
+            app.dispatch(Command::Partial("В поле".into())),
+            vec![Effect::PasteText]
+        );
+    }
+    #[test]
     fn waits_for_real_models_instead_of_claiming_ready() {
         let mut app = Controller::new(Settings::default());
         assert_eq!(app.view.phase, Phase::Loading);
         assert!(!app.view.status.contains("UI-демо"));
         assert_eq!(app.dispatch(Command::Toggle), vec![Effect::ShowError]);
+    }
+    #[test]
+    fn partial_transcript_is_inserted_while_microphone_keeps_recording() {
+        let mut app = ready();
+        app.dispatch(Command::Toggle);
+        assert_eq!(
+            app.dispatch(Command::Partial("Привет".into())),
+            vec![Effect::PasteText]
+        );
+        assert_eq!(app.view.phase, Phase::Recording);
+        assert_eq!(app.view.recognized_text, "Привет");
+        app.dispatch(Command::Pasted);
+        assert_eq!(app.view.phase, Phase::Recording);
+        assert_eq!(app.view.recognized_text, "Привет");
+        app.dispatch(Command::Cancel);
+        assert!(
+            app.dispatch(Command::Partial("Поздний ответ".into()))
+                .is_empty()
+        );
+        assert_eq!(app.view.phase, Phase::Idle);
+    }
+    #[test]
+    fn losing_focus_preserves_live_text_for_manual_recovery_and_stops_capture() {
+        let mut app = ready();
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::Partial("Часть текста".into()));
+        let effects = app.dispatch(Command::PasteFailed {
+            reason: "Поле изменилось".into(),
+            remaining: "Часть текста".into(),
+        });
+        assert_eq!(app.view.phase, Phase::Recovery);
+        assert!(effects.contains(&Effect::CancelRecording));
+        assert_eq!(app.view.recognized_text, "Часть текста");
     }
     #[test]
     fn recording_can_be_cancelled_but_processing_cannot() {
@@ -366,7 +496,10 @@ mod tests {
             app.dispatch(Command::Recognized("реальная речь".into())),
             vec![Effect::PasteText]
         );
-        app.dispatch(Command::PasteFailed("Поле закрыто".into()));
+        app.dispatch(Command::PasteFailed {
+            reason: "Поле закрыто".into(),
+            remaining: "реальная речь".into(),
+        });
         assert_eq!(app.view.phase, Phase::Recovery);
         assert_eq!(app.view.recognized_text, "реальная речь");
     }
@@ -453,6 +586,32 @@ mod tests {
         assert!(app.view.recognized_text.is_empty());
     }
     #[test]
+    fn failed_live_session_only_offers_uninserted_suffix() {
+        let mut app = ready();
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::Partial("Уже введено. Ещё текст.".into()));
+        app.dispatch(Command::Failed {
+            message: "Сбой микрофона".into(),
+            model: false,
+            inserted: "Уже введено. ".len(),
+        });
+        assert_eq!(app.view.phase, Phase::Recovery);
+        assert_eq!(app.view.recognized_text, "Ещё текст.");
+    }
+    #[test]
+    fn failure_after_all_text_was_inserted_does_not_offer_it_again() {
+        let mut app = ready();
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::Partial("Введено".into()));
+        app.dispatch(Command::Failed {
+            message: "Сбой модели".into(),
+            model: true,
+            inserted: "Введено".len(),
+        });
+        assert_eq!(app.view.phase, Phase::Error);
+        assert!(app.view.recognized_text.is_empty());
+    }
+    #[test]
     fn model_failure_keeps_an_already_recognized_result() {
         let mut app = ready();
         app.dispatch(Command::Toggle);
@@ -461,6 +620,7 @@ mod tests {
         app.dispatch(Command::Failed {
             message: "Процесс остановлен".into(),
             model: true,
+            inserted: 0,
         });
         assert_eq!(app.view.phase, Phase::Recovery);
         assert_eq!(app.view.recognized_text, "Сохранённый результат");

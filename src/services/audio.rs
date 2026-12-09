@@ -1,12 +1,10 @@
 //! This thread owns the microphone. The audio callback never waits for the UI.
+use super::streaming::Packetizer;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 pub enum Command {
@@ -16,8 +14,9 @@ pub enum Command {
     Quit,
 }
 pub enum Event {
-    Started(u64),
-    Finished(u64, PathBuf),
+    Started(u64, u32),
+    Chunk(u64, Vec<f32>),
+    Finished(u64),
     Failed(u64, String),
     Level(f32),
 }
@@ -103,39 +102,12 @@ fn open(tx: Sender<Vec<f32>>, failed: Arc<AtomicBool>) -> Result<(cpal::Stream, 
     Ok((stream, config.sample_rate.0))
 }
 
-fn save(id: u64, samples: &[f32], rate: u32) -> Result<PathBuf, String> {
-    let dir = crate::storage::data_dir().join("audio");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("record-{}-{id}.wav", std::process::id()));
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let result = (|| {
-        let mut writer = hound::WavWriter::create(&path, spec).map_err(|e| e.to_string())?;
-        for sample in samples {
-            writer
-                .write_sample((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-                .map_err(|e| e.to_string())?;
-        }
-        writer.finalize().map_err(|e| e.to_string())?;
-        Ok(path.clone())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&path);
-    }
-    result
-}
-
 fn run(commands: Receiver<Command>, events: Sender<Event>) {
     let (chunks_tx, chunks_rx) = bounded::<Vec<f32>>(128);
     let failed = Arc::new(AtomicBool::new(false));
     let mut active = None;
     let mut id = 0;
-    let mut rate = 16000;
-    let mut samples = Vec::new();
+    let mut packets = Packetizer::new(16000);
     let mut last_level = std::time::Instant::now();
     loop {
         select! {
@@ -143,55 +115,65 @@ fn run(commands: Receiver<Command>, events: Sender<Event>) {
                 Ok(Command::Start(job)) => {
                     if active.is_some() { continue; }
                     while chunks_rx.try_recv().is_ok() {}
-                    samples.clear(); failed.store(false, Ordering::Relaxed); id = job;
+                    failed.store(false, Ordering::Relaxed); id = job;
                     match open(chunks_tx.clone(), failed.clone()) {
-                        Ok((stream, sample_rate)) => { active = Some(stream); rate = sample_rate; let _ = events.send(Event::Started(id)); }
+                        Ok((stream, rate)) => {
+                            packets = Packetizer::new(rate);
+                            active = Some(stream);
+                            let _ = events.send(Event::Started(id, rate));
+                        }
                         Err(e) => { let _ = events.send(Event::Failed(id, e)); }
                     }
                 }
                 Ok(Command::Finish) => {
                     if active.take().is_none() { continue; }
-                    while let Ok(chunk) = chunks_rx.try_recv() { samples.extend(chunk); }
-                    samples.truncate(rate as usize * 900);
-                    complete(id, &samples, rate, failed.load(Ordering::Relaxed), &events);
-                    samples.clear();
+                    while let Ok(chunk) = chunks_rx.try_recv() {
+                        publish_packets(id, packets.push(&chunk), &events);
+                    }
+                    complete(id, &mut packets, failed.load(Ordering::Relaxed), &events);
                 }
-                Ok(Command::Cancel) => { active.take(); samples.clear(); while chunks_rx.try_recv().is_ok() {} }
+                Ok(Command::Cancel) => {
+                    active.take(); packets = Packetizer::new(16000);
+                    while chunks_rx.try_recv().is_ok() {}
+                }
                 Ok(Command::Quit) | Err(_) => break,
             },
             recv(chunks_rx) -> chunk => if let Ok(chunk) = chunk {
                 if active.is_none() { continue; }
-                if last_level.elapsed().as_millis() >= 120 {
+                if last_level.elapsed().as_millis() >= 60 {
                     let level = chunk.iter().copied().map(f32::abs).fold(0.0, f32::max);
                     let _ = events.send(Event::Level((level * 5.0).min(1.0)));
                     last_level = std::time::Instant::now();
                 }
-                let remaining = (rate as usize * 900).saturating_sub(samples.len());
-                samples.extend(chunk.into_iter().take(remaining));
-                if samples.len() >= rate as usize * 900 || failed.load(Ordering::Relaxed) {
+                publish_packets(id, packets.push(&chunk), &events);
+                if packets.limit_reached() || failed.load(Ordering::Relaxed) {
                     active.take();
-                    complete(id, &samples, rate, failed.load(Ordering::Relaxed), &events);
-                    samples.clear();
+                    complete(id, &mut packets, failed.load(Ordering::Relaxed), &events);
                 }
             },
             default(std::time::Duration::from_millis(100)) => {
                 if active.is_some() && failed.load(Ordering::Relaxed) {
-                    active.take(); complete(id, &samples, rate, true, &events); samples.clear();
+                    active.take(); complete(id, &mut packets, true, &events);
                 }
             }
         }
     }
 }
-fn complete(id: u64, samples: &[f32], rate: u32, failed: bool, events: &Sender<Event>) {
-    let event = if failed {
-        Event::Failed(id, "Микрофон пропустил часть звука или отключился. Проверьте подключение и повторите запись.".into())
-    } else {
-        match save(id, samples, rate) {
-            Ok(path) => Event::Finished(id, path),
-            Err(e) => Event::Failed(id, e),
-        }
-    };
-    let _ = events.send(event);
+fn publish_packets(id: u64, packets: Vec<Vec<f32>>, events: &Sender<Event>) {
+    for packet in packets {
+        let _ = events.send(Event::Chunk(id, packet));
+    }
+}
+fn complete(id: u64, packets: &mut Packetizer, failed: bool, events: &Sender<Event>) {
+    if failed {
+        let _ = events.send(Event::Failed(id, "Микрофон пропустил часть звука или отключился. Уже введённый текст сохранён; повторите запись.".into()));
+        return;
+    }
+    let tail = packets.finish();
+    if !tail.is_empty() {
+        let _ = events.send(Event::Chunk(id, tail));
+    }
+    let _ = events.send(Event::Finished(id));
 }
 
 #[cfg(test)]
@@ -207,25 +189,22 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap()
         {
-            Event::Started(987654) => {}
+            Event::Started(987654, rate) => assert!(rate >= 8000),
             Event::Failed(_, error) => panic!("Microphone: {error}"),
             _ => panic!("Unexpected audio event"),
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
         audio.commands.send(Command::Finish).unwrap();
+        let mut captured = 0;
         loop {
             match audio
                 .events
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .unwrap()
             {
-                Event::Finished(987654, path) => {
-                    let reader = hound::WavReader::open(&path).unwrap();
-                    assert_eq!(reader.spec().channels, 1);
-                    assert!(reader.spec().sample_rate >= 8000);
-                    assert!(reader.duration() > 0);
-                    drop(reader);
-                    std::fs::remove_file(path).unwrap();
+                Event::Chunk(987654, packet) => captured += packet.len(),
+                Event::Finished(987654) => {
+                    assert!(captured > 0);
                     break;
                 }
                 Event::Failed(_, error) => panic!("Microphone: {error}"),
@@ -239,7 +218,7 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .unwrap()
             {
-                Event::Started(987655) => break,
+                Event::Started(987655, _) => break,
                 Event::Failed(_, error) => panic!("Microphone reopen: {error}"),
                 _ => {}
             }

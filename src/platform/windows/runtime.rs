@@ -5,13 +5,10 @@ use super::{
 use crate::{
     app::{Command, Controller},
     domain::{Phase, ProcessSuggestion},
-    services::{audio, inference::Inference},
+    services::{audio, inference::Inference, streaming::Transcript},
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 pub struct Runtime {
     audio: audio::Audio,
@@ -19,7 +16,8 @@ pub struct Runtime {
     pub target: Option<Target>,
     pub level: f32,
     job: u64,
-    pending_audio: Option<PathBuf>,
+    transcript: Transcript,
+    stream: Option<u64>,
     paste: Option<PendingPaste>,
     port_tx: Sender<String>,
     port_events: Receiver<String>,
@@ -55,7 +53,8 @@ impl Runtime {
             target: None,
             level: 0.0,
             job: 0,
-            pending_audio: None,
+            transcript: Transcript::default(),
+            stream: None,
             paste: None,
             port_tx,
             port_events,
@@ -66,57 +65,66 @@ impl Runtime {
     }
     pub fn load_models(&mut self) {
         self.inference.take();
-        self.clear_audio();
+        self.stream = None;
         match Inference::spawn() {
             Ok(worker) => self.inference = Some(worker),
             Err(message) => enqueue(Command::Failed {
                 message,
                 model: true,
+                inserted: 0,
             }),
         }
     }
     pub fn start(&mut self) {
-        match Target::capture() {
-            Ok(target) => {
-                self.target = Some(target);
-                self.job += 1;
-                let _ = self.audio.commands.send(audio::Command::Start(self.job));
-            }
-            Err(message) => enqueue(Command::Failed {
-                message,
-                model: false,
-            }),
-        }
+        // No editable field is a supported clipboard-only session, not an error.
+        // Select the destination once: a field focused later must not receive the dictation.
+        self.target = Target::capture().ok();
+        self.job += 1;
+        self.transcript = Transcript::default();
+        self.paste = None;
+        let _ = self.audio.commands.send(audio::Command::Start(self.job));
     }
     pub fn finish(&mut self) {
         let _ = self.audio.commands.send(audio::Command::Finish);
     }
     pub fn cancel(&mut self) {
         let _ = self.audio.commands.send(audio::Command::Cancel);
+        if let Some(id) = self.stream.take() {
+            self.send_stream(serde_json::json!({"op":"cancel", "id":id}));
+        }
+        self.job += 1; // Late packets/results cannot enter the next recording.
         self.target.take();
         self.paste.take();
         self.level = 0.0;
     }
-    pub fn recognize(&mut self, path: PathBuf) {
-        self.pending_audio = Some(path.clone());
+    fn send_stream(&mut self, request: serde_json::Value) {
         if let Err(message) = self
             .inference
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| "Модели недоступны".to_string())
-            .and_then(|worker| worker.transcribe(self.job, &path))
+            .and_then(|worker| worker.send(request))
         {
-            self.clear_audio();
+            self.stream = None;
+            self.inference.take();
+            let _ = self.audio.commands.send(audio::Command::Cancel);
             enqueue(Command::Failed {
                 message,
                 model: true,
+                inserted: self.transcript.inserted_len(),
             });
         }
     }
+    pub fn finish_stream(&mut self) {
+        if self.stream == Some(self.job) {
+            self.send_stream(serde_json::json!({"op":"finish", "id":self.job}));
+        }
+    }
     pub fn prepare_paste(&mut self) {
-        self.paste = Some(PendingPaste {
-            deadline: Instant::now() + Duration::from_secs(3),
-            restored_at: None,
-        });
+        if self.paste.is_none() {
+            self.paste = Some(PendingPaste {
+                deadline: Instant::now() + Duration::from_secs(3),
+            });
+        }
     }
     pub fn release_port(&self, port: u16) {
         let tx = self.port_tx.clone();
@@ -134,11 +142,6 @@ impl Runtime {
         self.suggestion_id += 1;
         let _ = self.suggestion_tx.send((self.suggestion_id, query));
     }
-    fn clear_audio(&mut self) {
-        if let Some(path) = self.pending_audio.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
     pub fn poll(&mut self, controller: &Controller) {
         for (id, query, items) in self.suggestion_events.try_iter() {
             if id == self.suggestion_id {
@@ -147,15 +150,18 @@ impl Runtime {
         }
         while let Ok(event) = self.audio.events.try_recv() {
             match event {
-                audio::Event::Started(id) if id == self.job => enqueue(Command::RecordingStarted),
-                audio::Event::Finished(id, path) => {
-                    if id == self.job
-                        && matches!(controller.view.phase, Phase::Recording | Phase::Processing)
-                    {
-                        enqueue(Command::AudioReady(path));
-                    } else {
-                        let _ = std::fs::remove_file(path);
-                    }
+                audio::Event::Started(id, rate) if id == self.job => {
+                    self.stream = Some(id);
+                    self.send_stream(
+                        serde_json::json!({"op":"start", "id":id, "sample_rate":rate}),
+                    );
+                    enqueue(Command::RecordingStarted(self.target.is_none()));
+                }
+                audio::Event::Chunk(id, samples) if id == self.job && self.stream == Some(id) => {
+                    self.send_stream(serde_json::json!({"op":"chunk", "id":id, "samples":samples}));
+                }
+                audio::Event::Finished(id) if id == self.job && self.stream == Some(id) => {
+                    enqueue(Command::AudioFinished);
                 }
                 audio::Event::Failed(id, message)
                     if id == self.job
@@ -167,6 +173,7 @@ impl Runtime {
                     enqueue(Command::Failed {
                         message,
                         model: false,
+                        inserted: self.transcript.inserted_len(),
                     })
                 }
                 audio::Event::Level(level) => self.level = level,
@@ -198,25 +205,37 @@ impl Runtime {
                 Some("progress" | "notice") if id.is_none() || id == Some(self.job) => {
                     enqueue(Command::Progress(message()))
                 }
+                Some("partial")
+                    if id == Some(self.job)
+                        && matches!(
+                            controller.view.phase,
+                            Phase::Recording | Phase::Processing
+                        ) =>
+                {
+                    enqueue(Command::Partial(
+                        event["text"].as_str().unwrap_or_default().into(),
+                    ));
+                }
                 Some("result") if id == Some(self.job) => {
-                    self.clear_audio();
+                    self.stream = None;
                     enqueue(Command::Recognized(
                         event["text"].as_str().unwrap_or_default().into(),
                     ));
                 }
                 Some("error") if id.is_none() || id == Some(self.job) => {
-                    self.clear_audio();
                     enqueue(Command::Failed {
                         message: message(),
                         model: event["stage"].as_str() != Some("transcribe"),
+                        inserted: self.transcript.inserted_len(),
                     });
                 }
                 Some("exited") => {
-                    self.clear_audio();
+                    self.stream = None;
                     self.inference.take();
                     enqueue(Command::Failed {
                         message: message(),
                         model: true,
+                        inserted: self.transcript.inserted_len(),
                     });
                 }
                 _ => {}
@@ -225,57 +244,75 @@ impl Runtime {
         while let Ok(message) = self.port_events.try_recv() {
             enqueue(Command::PortFinished(message));
         }
-        if self.paste.is_some() && controller.view.phase == Phase::Pasting {
-            match self.try_paste(&controller.view.recognized_text) {
+        if self.paste.is_some()
+            && matches!(
+                controller.view.phase,
+                Phase::Recording | Phase::Processing | Phase::Pasting
+            )
+        {
+            match self.try_paste(
+                &controller.view.recognized_text,
+                controller.view.phase == Phase::Pasting,
+            ) {
                 Ok(false) => {}
                 Ok(true) => {
                     self.paste.take();
-                    self.target.take();
-                    enqueue(Command::Pasted);
+                    let copied = controller.view.phase == Phase::Pasting && self.target.is_none();
+                    if controller.view.phase == Phase::Pasting {
+                        self.target.take();
+                    }
+                    enqueue(if copied {
+                        Command::Copied
+                    } else {
+                        Command::Pasted
+                    });
                 }
                 Err(reason) => {
                     self.paste.take();
-                    self.target.take();
-                    enqueue(Command::PasteFailed(reason));
+                    enqueue(Command::PasteFailed {
+                        reason,
+                        remaining: self.transcript.pending().to_owned(),
+                    });
                 }
             }
         }
     }
-    fn try_paste(&mut self, text: &str) -> Result<bool, String> {
-        let pending = self.paste.as_mut().unwrap();
+    fn try_paste(&mut self, text: &str, final_result: bool) -> Result<bool, String> {
+        self.transcript.update(text)?;
+        let pending = self.paste.as_ref().unwrap();
+        if self.target.is_none() {
+            if !final_result {
+                return Ok(true);
+            }
+            if unsafe { copy_to_clipboard(context().main, text) } {
+                self.transcript.acknowledge();
+                return Ok(true);
+            }
+            if Instant::now() < pending.deadline {
+                return Ok(false);
+            }
+            return Err("Буфер обмена занят. Распознанный текст сохранён ниже — его можно скопировать вручную.".into());
+        }
         if target::modifiers_down() {
             if Instant::now() > pending.deadline {
-                return Err("Горячие клавиши не отпущены. Скопируйте текст вручную.".into());
+                return Err("Горячие клавиши не отпущены. Уже введённый текст сохранён; оставшийся можно скопировать ниже.".into());
             }
             return Ok(false);
         }
-        let target = self
-            .target
-            .as_ref()
-            .ok_or("Исходное поле не найдено. Скопируйте текст вручную.")?;
-        if pending.restored_at.is_none() {
-            target.restore()?;
-            pending.restored_at = Some(Instant::now());
-            return Ok(false);
+        if !self.transcript.pending().is_empty() {
+            let target = self.target.as_ref().ok_or("Исходное поле не найдено.")?;
+            if !target.matches() {
+                return Err("Поле ввода изменилось. Запись остановлена. Ниже только ещё не введённый текст.".into());
+            }
+            target::type_text(self.transcript.pending())?;
+            self.transcript.acknowledge();
         }
-        if pending.restored_at.unwrap().elapsed() < Duration::from_millis(100) {
-            return Ok(false);
+        if final_result && !unsafe { copy_to_clipboard(context().main, text) } {
+            // Live text is already in the field; clipboard contention must not replay it.
+            enqueue(Command::Progress(
+                "Текст введён. Буфер обмена занят другой программой.".into(),
+            ));
         }
-        if !target.matches() {
-            return Err("Исходное поле больше не активно. Скопируйте текст вручную.".into());
-        }
-        if !unsafe { copy_to_clipboard(context().main, text) } {
-            return Err("Буфер обмена занят. Скопируйте текст вручную.".into());
-        }
-        if !target.matches() {
-            return Err("Поле изменилось перед вставкой. Скопируйте текст вручную.".into());
-        }
-        target::paste()?;
         Ok(true)
-    }
-}
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        self.clear_audio();
     }
 }

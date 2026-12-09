@@ -43,6 +43,29 @@ impl Target {
             let element = automation
                 .GetFocusedElement()
                 .map_err(|e| format!("Не удалось запомнить поле: {e}"))?;
+            let value_read_only = element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|pattern| pattern.CurrentIsReadOnly())
+                .ok()
+                .map(|value| value.as_bool());
+            let text_edit = element
+                .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+                .is_ok();
+            let native_caret = !info.hwndCaret.is_null()
+                && (info.hwndCaret == info.hwndFocus
+                    || IsChild(info.hwndFocus, info.hwndCaret) != 0);
+            if element
+                .CurrentIsPassword()
+                .is_ok_and(|value| value.as_bool())
+                || !element
+                    .CurrentIsEnabled()
+                    .is_ok_and(|value| value.as_bool())
+                || !editable(native_caret, value_read_only, text_edit)
+            {
+                return Err(
+                    "Активного редактируемого поля нет; результат будет в буфере обмена.".into(),
+                );
+            }
             Ok(Self {
                 root,
                 process,
@@ -60,43 +83,26 @@ impl Target {
             if GetGUIThreadInfo(thread, &mut info) != 0 && !info.hwndCaret.is_null() {
                 let mut point = POINT {
                     x: info.rcCaret.right + 8,
-                    y: info.rcCaret.top,
+                    y: info.rcCaret.bottom + 10,
                 };
                 ClientToScreen(info.hwndCaret, &mut point);
                 return Some(point);
             }
             self.element.CurrentBoundingRectangle().ok().map(|r| POINT {
                 x: r.left + 8,
-                y: r.top + 8,
+                y: r.top + 34,
             })
         }
     }
-    pub fn restore(&self) -> Result<(), String> {
+    pub fn matches(&self) -> bool {
         unsafe {
             let mut process = 0;
             if IsWindow(self.root) == 0
                 || IsWindow(self.focus) == 0
                 || GetWindowThreadProcessId(self.root, &mut process) == 0
                 || process != self.process
+                || GetForegroundWindow() != self.root
             {
-                return Err("Исходное поле закрыто. Скопируйте текст вручную.".into());
-            }
-            if IsIconic(self.root) != 0 {
-                ShowWindow(self.root, SW_RESTORE);
-            }
-            if SetForegroundWindow(self.root) == 0 {
-                return Err(
-                    "Не удалось вернуть фокус в исходное окно. Скопируйте текст вручную.".into(),
-                );
-            }
-            self.element
-                .SetFocus()
-                .map_err(|_| "Исходное поле недоступно. Скопируйте текст вручную.".into())
-        }
-    }
-    pub fn matches(&self) -> bool {
-        unsafe {
-            if GetForegroundWindow() != self.root {
                 return false;
             }
             self.automation
@@ -107,6 +113,10 @@ impl Target {
     }
 }
 
+fn editable(native_caret: bool, value_read_only: Option<bool>, text_edit: bool) -> bool {
+    value_read_only != Some(true) && (native_caret || value_read_only == Some(false) || text_edit)
+}
+
 pub fn modifiers_down() -> bool {
     unsafe {
         [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
@@ -114,40 +124,32 @@ pub fn modifiers_down() -> bool {
             .any(|key| GetAsyncKeyState(key as i32) < 0)
     }
 }
-pub fn paste() -> Result<(), String> {
+/// Unicode input avoids changing the clipboard or triggering Ctrl+V per token.
+pub fn type_text(text: &str) -> Result<(), String> {
     unsafe {
-        let keys = [
-            (VK_CONTROL, 0),
-            (0x56, 0),
-            (0x56, KEYEVENTF_KEYUP),
-            (VK_CONTROL, KEYEVENTF_KEYUP),
-        ];
-        let inputs: Vec<INPUT> = keys
-            .into_iter()
-            .map(|(key, flags)| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: key,
-                        wScan: 0,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
+        let mut inputs = Vec::new();
+        for unit in text.encode_utf16() {
+            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wScan: unit,
+                            dwFlags: flags,
+                            ..zeroed()
+                        },
                     },
-                },
-            })
-            .collect();
-        if SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            size_of::<INPUT>() as i32,
-        ) != inputs.len() as u32
+                });
+            }
+        }
+        if !inputs.is_empty()
+            && SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            ) != inputs.len() as u32
         {
-            let releases = [inputs[2], inputs[3]];
-            SendInput(2, releases.as_ptr(), size_of::<INPUT>() as i32);
-            return Err(
-                "Windows не разрешила вставку. Скопируйте текст из окна результата.".into(),
-            );
+            return Err("Windows не разрешила полный ввод. Часть фрагмента могла попасть в поле; проверьте его перед ручным копированием.".into());
         }
         Ok(())
     }
@@ -155,5 +157,17 @@ pub fn paste() -> Result<(), String> {
 
 pub struct PendingPaste {
     pub deadline: Instant,
-    pub restored_at: Option<Instant>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::editable;
+    #[test]
+    fn focus_without_editability_is_not_a_typing_destination() {
+        assert!(!editable(false, None, false)); // Desktop, button, ordinary window.
+        assert!(!editable(true, Some(true), true)); // A readonly field can still have a caret.
+        assert!(editable(false, Some(false), false)); // Browser input with no Win32 caret.
+        assert!(editable(false, None, true)); // Rich editor with TextEditPattern.
+        assert!(editable(true, None, false)); // Native caret, custom editor UIA provider.
+    }
 }

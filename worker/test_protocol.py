@@ -23,6 +23,24 @@ class ProtocolTests(unittest.TestCase):
         value = {"op": "transcribe", "id": 7, "path": "D:/record.wav"}
         self.assertEqual(parse_request(value), value)
 
+    def test_stream_requests_validate_audio_rate_and_finite_bounded_packets(self):
+        for value in [
+            {"op": "start", "id": 9, "sample_rate": 48000},
+            {"op": "chunk", "id": 9, "samples": [0.0, -0.5, 0.25]},
+            {"op": "finish", "id": 9}, {"op": "cancel", "id": 9},
+        ]:
+            with self.subTest(value=value):
+                self.assertEqual(parse_request(value), value)
+        for value in [
+            {"op": "start", "id": 9, "sample_rate": 0},
+            {"op": "start", "id": True, "sample_rate": 16000},
+            {"op": "chunk", "id": 9, "samples": [float("nan")]},
+            {"op": "chunk", "id": 9, "samples": [True]},
+            {"op": "chunk", "id": 9, "samples": [0.0] * 192001},
+        ]:
+            with self.subTest(op=value["op"]), self.assertRaises(ValueError):
+                parse_request(value)
+
     def test_invalid_requests_are_rejected(self):
         for value in [None, [], {}, {"op": "shell"},
                       {"op": "transcribe", "id": 1},

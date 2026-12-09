@@ -65,6 +65,9 @@ struct Context {
     background: HBRUSH,
     field: HBRUSH,
     icon: HICON,
+    small_icon: HICON,
+    overlay_dpi: u32,
+    overlay_tip: HWND,
     scale: f32,
     phase: Option<Phase>,
     started: Option<Instant>,
@@ -85,6 +88,9 @@ impl Default for Context {
             background: null_mut(),
             field: null_mut(),
             icon: null_mut(),
+            small_icon: null_mut(),
+            overlay_dpi: 96,
+            overlay_tip: null_mut(),
             scale: 1.0,
             phase: None,
             started: None,
@@ -108,6 +114,10 @@ fn enqueue(command: Command) {
 }
 fn scaled(n: i32) -> i32 {
     (n as f32 * context().scale).round() as i32
+}
+
+fn overlay_scaled(n: i32) -> i32 {
+    (n as f32 * ui::surface::PanelLayout::at_dpi(context().overlay_dpi).scale()).round() as i32
 }
 
 // Match the reference layout directly at this narrow Win32 construction boundary.
@@ -245,7 +255,7 @@ unsafe fn window(title: &str, kind: isize, w: i32, h: i32, owner: HWND) -> Resul
     unsafe {
         let overlay = kind == OVERLAY_KIND;
         let ex = if overlay {
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED
         } else {
             0
         };
@@ -285,7 +295,7 @@ unsafe fn window(title: &str, kind: isize, w: i32, h: i32, owner: HWND) -> Resul
             hwnd,
             WM_SETICON,
             ICON_SMALL as usize,
-            context().icon as isize,
+            context().small_icon as isize,
         );
         SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, context().icon as isize);
         Ok(hwnd)
@@ -436,14 +446,15 @@ unsafe fn create_ui() -> Result<(), String> {
             false,
         );
 
-        let overlay = window("Giga Dictation — запись", OVERLAY_KIND, 64, 32, null_mut())?;
+        let overlay = window(
+            "Giga Dictation — потоковая запись",
+            OVERLAY_KIND,
+            ui::surface::WIDTH,
+            ui::surface::HEIGHT,
+            null_mut(),
+        )?;
         CONTEXT.with(|c| c.borrow_mut().overlay = overlay);
-        SetWindowRgn(
-            overlay,
-            CreateRoundRectRgn(0, 0, scaled(65), scaled(33), scaled(32), scaled(32)),
-            0,
-        );
-        SetTimer(overlay, 1, 60, None);
+        SetTimer(overlay, 1, 33, None);
         overlay_tooltips(overlay);
 
         let result = window("Распознанный текст", RESULT_KIND, 500, 330, null_mut())?;
@@ -474,8 +485,10 @@ unsafe fn get_text(hwnd: HWND) -> String {
 
 unsafe fn overlay_tooltips(overlay: HWND) {
     use std::sync::LazyLock;
-    static FINISH: LazyLock<Vec<u16>> = LazyLock::new(|| wide("Завершить запись и вставить текст"));
-    static CANCEL: LazyLock<Vec<u16>> = LazyLock::new(|| wide("Отменить запись без распознавания"));
+    static FINISH: LazyLock<Vec<u16>> =
+        LazyLock::new(|| wide("Завершить запись — последние слова будут дописаны"));
+    static CANCEL: LazyLock<Vec<u16>> =
+        LazyLock::new(|| wide("Остановить запись; уже введённый текст останется"));
     unsafe {
         let tip = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -491,13 +504,22 @@ unsafe fn overlay_tooltips(overlay: HWND) {
             GetModuleHandleW(null()),
             null(),
         );
-        for (id, x, width, value) in [(1, 4, 30, FINISH.as_ptr()), (2, 38, 22, CANCEL.as_ptr())] {
+        CONTEXT.with(|c| c.borrow_mut().overlay_tip = tip);
+        for (id, x, width, value) in [
+            (1, 4, 154, FINISH.as_ptr()),
+            (2, ui::surface::CANCEL_X, 32, CANCEL.as_ptr()),
+        ] {
             let tool = TTTOOLINFOW {
                 cbSize: size_of::<TTTOOLINFOW>() as u32,
                 uFlags: TTF_SUBCLASS,
                 hwnd: overlay,
                 uId: id,
-                rect: rect(scaled(x), 0, scaled(width), scaled(32)),
+                rect: rect(
+                    overlay_scaled(x),
+                    0,
+                    overlay_scaled(width),
+                    overlay_scaled(ui::surface::HEIGHT),
+                ),
                 lpszText: value as *mut u16,
                 ..zeroed()
             };
@@ -505,6 +527,35 @@ unsafe fn overlay_tooltips(overlay: HWND) {
         }
     }
 }
+unsafe fn update_overlay_tool_rects() {
+    unsafe {
+        let c = context();
+        if c.overlay_tip.is_null() {
+            return;
+        }
+        for (id, x, width) in [(1, 4, 154), (2, ui::surface::CANCEL_X, 32)] {
+            let tool = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                hwnd: c.overlay,
+                uId: id,
+                rect: rect(
+                    overlay_scaled(x),
+                    0,
+                    overlay_scaled(width),
+                    overlay_scaled(ui::surface::HEIGHT),
+                ),
+                ..zeroed()
+            };
+            SendMessageW(
+                c.overlay_tip,
+                TTM_NEWTOOLRECTW,
+                0,
+                &tool as *const TTTOOLINFOW as isize,
+            );
+        }
+    }
+}
+
 unsafe fn set_text(parent: HWND, id: i32, value: &str) {
     unsafe {
         let child = GetDlgItem(parent, id);
@@ -666,16 +717,37 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             }
             WM_LBUTTONUP if kind == OVERLAY_KIND => {
-                if (lp as u32 & 0xffff) as i32 > scaled(38) {
+                if ui::surface::PanelLayout::at_dpi(context().overlay_dpi)
+                    .cancel_hit((lp as u32 & 0xffff) as i32)
+                {
                     enqueue(Command::Cancel);
                 } else {
                     enqueue(Command::Toggle);
                 }
                 return 0;
             }
+            WM_DPICHANGED if kind == OVERLAY_KIND => {
+                CONTEXT.with(|c| c.borrow_mut().overlay_dpi = wp as u32 & 0xffff);
+                let size = ui::surface::PanelLayout::at_dpi(context().overlay_dpi).size();
+                let proposed = &*(lp as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    proposed.left,
+                    proposed.top,
+                    size.0,
+                    size.1,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                update_overlay_tool_rects();
+                render_overlay(hwnd);
+                return 0;
+            }
             WM_MOUSEACTIVATE if kind == OVERLAY_KIND => return MA_NOACTIVATE as isize,
             WM_TIMER if kind == OVERLAY_KIND => {
-                InvalidateRect(hwnd, null(), 0);
+                if IsWindowVisible(hwnd) != 0 {
+                    render_overlay(hwnd);
+                }
                 return 0;
             }
             WM_TIMER if kind == MAIN_KIND => return 0,
@@ -772,12 +844,32 @@ unsafe fn on_action(id: i32) {
     }
 }
 
+unsafe fn render_overlay(hwnd: HWND) {
+    unsafe {
+        let c = context();
+        ui::surface::recording_panel(
+            hwnd,
+            ui::surface::PanelLayout::at_dpi(c.overlay_dpi),
+            c.started
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or_default(),
+            c.level,
+            matches!(c.phase, Some(Phase::Processing | Phase::Pasting)),
+        );
+    }
+}
+
 unsafe fn paint_window(hwnd: HWND, kind: isize) {
     unsafe {
         let mut paint: PAINTSTRUCT = zeroed();
         let dc = BeginPaint(hwnd, &mut paint);
         let mut area: RECT = zeroed();
         GetClientRect(hwnd, &mut area);
+        if kind == OVERLAY_KIND {
+            EndPaint(hwnd, &paint);
+            render_overlay(hwnd);
+            return;
+        }
         FillRect(dc, &area, context().background);
         match kind {
             PORT_KIND => {
@@ -803,38 +895,7 @@ unsafe fn paint_window(hwnd: HWND, kind: isize) {
                 0x3a4252,
                 scaled(18),
             ),
-            OVERLAY_KIND => {
-                rounded(dc, area, 0x2e2f38, 0x484a56, scaled(32));
-                let busy = matches!(context().phase, Some(Phase::Processing | Phase::Pasting));
-                let elapsed = context()
-                    .started
-                    .map(|t| t.elapsed().as_secs_f32())
-                    .unwrap_or_default();
-                microphone(
-                    dc,
-                    scaled(5),
-                    scaled(3),
-                    scaled(26),
-                    if busy { 0xa59aff } else { 0xf47680 },
-                    if busy {
-                        (elapsed * 3.0).sin().abs()
-                    } else {
-                        context().level
-                    },
-                );
-                let pen = CreatePen(
-                    PS_SOLID,
-                    scaled(2).max(1),
-                    color(if busy { 0x727684 } else { 0xeef0f5 }),
-                );
-                let old = SelectObject(dc, pen);
-                MoveToEx(dc, scaled(42), scaled(11), null_mut());
-                LineTo(dc, scaled(52), scaled(21));
-                MoveToEx(dc, scaled(52), scaled(11), null_mut());
-                LineTo(dc, scaled(42), scaled(21));
-                SelectObject(dc, old);
-                DeleteObject(pen);
-            }
+            OVERLAY_KIND => {}
             _ => {}
         }
         EndPaint(hwnd, &paint);
@@ -1239,16 +1300,23 @@ unsafe fn show_overlay() {
             point.y += 12;
         }
         let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) >= 0 {
+            CONTEXT.with(|c| c.borrow_mut().overlay_dpi = dpi_x);
+        }
+        update_overlay_tool_rects();
         let mut monitor_info: MONITORINFO = zeroed();
         monitor_info.cbSize = size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(monitor, &mut monitor_info) != 0 {
             point.x = point.x.clamp(
                 monitor_info.rcWork.left + 4,
-                monitor_info.rcWork.right - scaled(64) - 4,
+                (monitor_info.rcWork.right - overlay_scaled(ui::surface::WIDTH) - 4)
+                    .max(monitor_info.rcWork.left + 4),
             );
             point.y = point.y.clamp(
                 monitor_info.rcWork.top + 4,
-                monitor_info.rcWork.bottom - scaled(32) - 4,
+                (monitor_info.rcWork.bottom - overlay_scaled(ui::surface::HEIGHT) - 4)
+                    .max(monitor_info.rcWork.top + 4),
             );
         }
         CONTEXT.with(|c| c.borrow_mut().started = Some(Instant::now()));
@@ -1257,8 +1325,8 @@ unsafe fn show_overlay() {
             HWND_TOPMOST,
             point.x,
             point.y,
-            scaled(64),
-            scaled(32),
+            overlay_scaled(ui::surface::WIDTH),
+            overlay_scaled(ui::surface::HEIGHT),
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
@@ -1318,8 +1386,8 @@ unsafe fn effect(
             Effect::StartRecording => runtime.start(),
             Effect::FinishRecording => runtime.finish(),
             Effect::CancelRecording => runtime.cancel(),
-            Effect::Recognize(path) => runtime.recognize(path),
-            Effect::PasteText => runtime.prepare_paste(),
+            Effect::FinishStream => runtime.finish_stream(),
+            Effect::PasteText | Effect::CopyText => runtime.prepare_paste(),
             Effect::LoadModels => runtime.load_models(),
             Effect::ReleasePort(port) => runtime.release_port(port),
             Effect::StopProcess(name) => runtime.stop_process(name),
@@ -1389,7 +1457,7 @@ unsafe fn tray(action: u32) {
         data.hWnd = context().main;
         data.uID = 1;
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        data.hIcon = context().icon;
+        data.hIcon = context().small_icon;
         data.uCallbackMessage = TRAY_MSG;
         let tip = wide("Giga Dictation · VoxLock + GigaAM-v4 RNNT");
         data.szTip[..tip.len()].copy_from_slice(&tip);
@@ -1433,17 +1501,9 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
         let scale = GetDpiForSystem() as f32 / 96.0;
-        let icon_bytes = include_bytes!("../../ui/assets/microphone.ico");
-        let offset = u32::from_le_bytes(icon_bytes[18..22].try_into().unwrap()) as usize;
-        let icon = CreateIconFromResourceEx(
-            icon_bytes[offset..].as_ptr(),
-            (icon_bytes.len() - offset) as u32,
-            1,
-            0x00030000,
-            32,
-            32,
-            LR_DEFAULTCOLOR,
-        );
+        let icon = ui::surface::app_icon(GetSystemMetricsForDpi(SM_CXICON, (96.0 * scale) as u32));
+        let small_icon =
+            ui::surface::app_icon(GetSystemMetricsForDpi(SM_CXSMICON, (96.0 * scale) as u32));
         CONTEXT.with(|c| {
             *c.borrow_mut() = Context {
                 scale,
@@ -1453,6 +1513,8 @@ pub fn run() -> Result<(), String> {
                 background: CreateSolidBrush(color(ui::BG)),
                 field: CreateSolidBrush(color(ui::FIELD)),
                 icon,
+                small_icon,
+                overlay_dpi: (96.0 * scale) as u32,
                 ..Context::default()
             }
         });
@@ -1530,6 +1592,7 @@ pub fn run() -> Result<(), String> {
             DeleteObject(object);
         }
         DestroyIcon(c.icon);
+        DestroyIcon(c.small_icon);
         Ok(())
     }
 }

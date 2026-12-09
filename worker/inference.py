@@ -13,6 +13,7 @@ import sys
 import traceback
 
 from protocol import parse_request, result_text
+from live import StreamServer
 
 PROTOCOL_OUTPUT = sys.stdout
 
@@ -109,6 +110,7 @@ def main():
         traceback.print_exc(file=sys.stderr)
         emit("error", stage="load", message=str(error))
         return 1
+    streams = StreamServer(pipeline)
     for line in sys.stdin:
         request_id = None
         try:
@@ -117,8 +119,15 @@ def main():
             if request["op"] == "shutdown":
                 return 0
             with contextlib.redirect_stdout(sys.stderr):
-                text = pipeline.transcribe(request["path"], request_id)
-            emit("result", id=request_id, text=text)
+                if request["op"] == "transcribe":
+                    if streams.session is not None:
+                        raise ValueError("Finish the active stream first")
+                    event = {"event": "result", "id": request_id,
+                             "text": pipeline.transcribe(request["path"], request_id)}
+                else:
+                    event = streams.handle(request)
+            if event is not None:
+                emit(event.pop("event"), **event)
         except Exception as error:
             traceback.print_exc(file=sys.stderr)
             emit("error", stage="transcribe", id=request_id, message=str(error))

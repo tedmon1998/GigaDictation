@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod inference;
+pub mod streaming;
 
 pub fn project_root() -> std::path::PathBuf {
     std::env::var_os("GIGA_DICTATION_ROOT")
