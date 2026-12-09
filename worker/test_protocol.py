@@ -1,0 +1,35 @@
+import unittest
+from types import SimpleNamespace
+
+from protocol import parse_request, result_text
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_prefers_formatted_head_over_raw(self):
+        value = {"e2e": SimpleNamespace(text="Привет, мир!"),
+                 "raw": SimpleNamespace(text="привет мир")}
+        self.assertEqual(result_text(value), "Привет, мир!")
+
+    def test_supports_single_head_and_empty_result(self):
+        self.assertEqual(result_text(SimpleNamespace(text="текст")), "текст")
+        self.assertEqual(result_text({}), "")
+        self.assertEqual(result_text({"e2e": SimpleNamespace(text="")}), "")
+
+    def test_missing_formatted_head_is_an_error_not_fake_transcription(self):
+        with self.assertRaises(ValueError):
+            result_text({"raw": SimpleNamespace(text="текст")})
+
+    def test_valid_transcription_request(self):
+        value = {"op": "transcribe", "id": 7, "path": "D:/record.wav"}
+        self.assertEqual(parse_request(value), value)
+
+    def test_invalid_requests_are_rejected(self):
+        for value in [None, [], {}, {"op": "shell"},
+                      {"op": "transcribe", "id": 1},
+                      {"op": "transcribe", "id": -1, "path": "a.wav"}]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_request(value)
+
+
+if __name__ == "__main__":
+    unittest.main()

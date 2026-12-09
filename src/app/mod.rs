@@ -1,0 +1,468 @@
+use crate::domain::{Phase, ProcessSuggestion, Settings, Shortcut, process_name, validate_port};
+use std::path::PathBuf;
+
+#[derive(Clone)]
+pub struct View {
+    pub settings: Settings,
+    pub draft_recording: Shortcut,
+    pub draft_port: Shortcut,
+    pub phase: Phase,
+    pub status: String,
+    pub port_status: String,
+    pub port_busy: bool,
+    pub error_title: String,
+    pub error_text: String,
+    pub recovery_reason: String,
+    pub recognized_text: String,
+}
+
+pub enum Command {
+    Capture(bool, Shortcut),
+    Save(bool),
+    SettingsSaved(Settings),
+    SettingsFailed(String),
+    Toggle,
+    Cancel,
+    RecordingStarted,
+    AudioReady(PathBuf),
+    Progress(String),
+    Loaded(String),
+    Recognized(String),
+    Failed {
+        message: String,
+        model: bool,
+    },
+    Pasted,
+    PasteFailed(String),
+    Port(String),
+    Process(String),
+    SearchProcesses(String),
+    ProcessSuggestions {
+        query: String,
+        items: Result<Vec<ProcessSuggestion>, String>,
+    },
+    PortFinished(String),
+    ShowSettings,
+    ShowPort,
+    HidePort,
+    Hide,
+    Retry,
+    Reload,
+    CloseDialog,
+    Quit,
+}
+#[derive(Debug, PartialEq)]
+pub enum Effect {
+    ApplySettings(Settings),
+    StartRecording,
+    FinishRecording,
+    CancelRecording,
+    Recognize(PathBuf),
+    PasteText,
+    LoadModels,
+    ReleasePort(u16),
+    StopProcess(String),
+    SearchProcesses(String),
+    UpdateSuggestions {
+        query: String,
+        items: Result<Vec<ProcessSuggestion>, String>,
+    },
+    RefreshSuggestions,
+    ShowSettings,
+    ShowPort,
+    HidePort,
+    HideWindows,
+    ShowOverlay,
+    HideOverlay,
+    ShowRecovery,
+    ShowError,
+    HideDialog,
+    Quit,
+}
+pub struct Controller {
+    pub view: View,
+    model_ready: bool,
+    device: String,
+}
+impl Controller {
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            view: View {
+                draft_recording: settings.recording.clone(),
+                draft_port: settings.port.clone(),
+                settings,
+                phase: Phase::Loading,
+                status: "Загрузка VoxLock + GigaAM-v4 RNNT…".into(),
+                port_status: "Если прав недостаточно, Windows запросит\nразрешение администратора."
+                    .into(),
+                port_busy: false,
+                error_title: String::new(),
+                error_text: String::new(),
+                recovery_reason: String::new(),
+                recognized_text: String::new(),
+            },
+            model_ready: false,
+            device: String::new(),
+        }
+    }
+    pub fn dispatch(&mut self, command: Command) -> Vec<Effect> {
+        use Command::*;
+        match command {
+            Capture(port, key) => {
+                if port {
+                    self.view.draft_port = key;
+                } else {
+                    self.view.draft_recording = key;
+                }
+                self.view.status = "Нажмите «Сохранить сочетание».".into();
+            }
+            Save(port) => {
+                let mut candidate = self.view.settings.clone();
+                let draft = if port {
+                    &self.view.draft_port
+                } else {
+                    &self.view.draft_recording
+                };
+                if let Err(e) = draft.validate() {
+                    return self.error("Горячая клавиша", e);
+                }
+                if port {
+                    candidate.port = draft.clone();
+                } else {
+                    candidate.recording = draft.clone();
+                }
+                if candidate.recording == candidate.port {
+                    return self.error(
+                        "Горячая клавиша",
+                        "Для записи и освобождения порта нужны разные сочетания.",
+                    );
+                }
+                return vec![Effect::ApplySettings(candidate)];
+            }
+            SettingsSaved(settings) => {
+                self.view.settings = settings;
+                self.view.status = "Сочетания сохранены".into();
+            }
+            SettingsFailed(error) => return self.error("Горячая клавиша", &error),
+            Toggle => match self.view.phase {
+                Phase::Idle => {
+                    self.view.phase = Phase::Recording;
+                    self.view.recognized_text.clear();
+                    return vec![Effect::StartRecording];
+                }
+                Phase::Recording => {
+                    self.view.phase = Phase::Processing;
+                    self.view.status = "Завершение записи…".into();
+                    return vec![Effect::FinishRecording];
+                }
+                Phase::Loading => {
+                    return self.error(
+                        "Giga Dictation",
+                        "Модели ещё загружаются. Дождитесь статуса «Готово».",
+                    );
+                }
+                _ => {}
+            },
+            RecordingStarted if self.view.phase == Phase::Recording => {
+                self.view.status = "Идёт запись. Нажмите сочетание повторно для завершения.".into();
+                return vec![Effect::HideWindows, Effect::ShowOverlay];
+            }
+            Cancel if self.view.phase == Phase::Recording => {
+                self.idle();
+                return vec![Effect::CancelRecording, Effect::HideOverlay];
+            }
+            AudioReady(path) if matches!(self.view.phase, Phase::Recording | Phase::Processing) => {
+                self.view.phase = Phase::Processing;
+                self.view.status = "VoxLock: выделение голоса…".into();
+                return vec![Effect::Recognize(path)];
+            }
+            Progress(text) => self.view.status = text,
+            Loaded(device) => {
+                self.model_ready = true;
+                self.device = device;
+                if self.view.phase == Phase::Loading {
+                    self.idle();
+                }
+            }
+            Recognized(text) if self.view.phase == Phase::Processing => {
+                if text.trim().is_empty() {
+                    self.idle();
+                    let mut effects = vec![Effect::HideOverlay];
+                    effects.extend(self.error(
+                        "Речь не распознана",
+                        "Проверьте микрофон и повторите запись.",
+                    ));
+                    return effects;
+                }
+                self.view.recognized_text = text;
+                self.view.phase = Phase::Pasting;
+                self.view.status = "Вставка текста…".into();
+                return vec![Effect::PasteText];
+            }
+            Pasted if self.view.phase == Phase::Pasting => {
+                self.view.recognized_text.clear();
+                self.idle();
+                return vec![Effect::HideOverlay];
+            }
+            PasteFailed(reason) if self.view.phase == Phase::Pasting => {
+                self.view.phase = Phase::Recovery;
+                self.view.recovery_reason = reason;
+                return vec![Effect::HideOverlay, Effect::ShowRecovery];
+            }
+            Failed { message, model } => {
+                if model {
+                    self.model_ready = false;
+                }
+                if matches!(self.view.phase, Phase::Recovery | Phase::Pasting)
+                    && !self.view.recognized_text.is_empty()
+                {
+                    self.view.phase = Phase::Recovery;
+                    self.view.recovery_reason =
+                        format!("{message}\nРаспознанный текст можно скопировать ниже.");
+                    return vec![
+                        Effect::CancelRecording,
+                        Effect::HideOverlay,
+                        Effect::ShowRecovery,
+                    ];
+                }
+                self.view.phase = Phase::Error;
+                self.view.status = "Ошибка".into();
+                let mut effects = vec![Effect::CancelRecording, Effect::HideOverlay];
+                effects.extend(self.error(
+                    if model {
+                        "Ошибка моделей"
+                    } else {
+                        "Не удалось завершить диктовку"
+                    },
+                    &message,
+                ));
+                return effects;
+            }
+            Port(text) if !self.view.port_busy => match validate_port(&text) {
+                Ok(port) => {
+                    self.view.port_busy = true;
+                    self.view.port_status = format!("Освобождаем порт {port}…");
+                    return vec![Effect::ReleasePort(port)];
+                }
+                Err(error) => self.view.port_status = error.into(),
+            },
+            Process(text) if !self.view.port_busy => match process_name(&text) {
+                Ok(name) => {
+                    self.view.port_busy = true;
+                    self.view.port_status = format!("Завершаем процессы {name}…");
+                    return vec![Effect::StopProcess(name)];
+                }
+                Err(error) => self.view.port_status = error.into(),
+            },
+            SearchProcesses(query) => return vec![Effect::SearchProcesses(query)],
+            ProcessSuggestions { query, items } => {
+                return vec![Effect::UpdateSuggestions { query, items }];
+            }
+            PortFinished(text) => {
+                self.view.port_busy = false;
+                self.view.port_status = text;
+                return vec![Effect::RefreshSuggestions];
+            }
+            ShowSettings => return vec![Effect::ShowSettings],
+            ShowPort => {
+                if self.busy() {
+                    return self.error("Giga Dictation", "Сначала завершите текущую диктовку.");
+                }
+                return vec![Effect::ShowPort];
+            }
+            HidePort => return vec![Effect::HidePort],
+            Hide => return vec![Effect::HideWindows],
+            Retry => {
+                let mut effects = vec![Effect::HideDialog];
+                if self.model_ready {
+                    self.idle();
+                    effects.push(Effect::ShowSettings);
+                } else {
+                    self.view.phase = Phase::Loading;
+                    self.view.status = "Перезапуск моделей…".into();
+                    effects.push(Effect::LoadModels);
+                }
+                return effects;
+            }
+            Reload => {
+                if self.busy() {
+                    return self.error("Giga Dictation", "Сначала завершите текущую диктовку.");
+                }
+                self.model_ready = false;
+                self.view.phase = Phase::Loading;
+                self.view.status = "Перезапуск моделей…".into();
+                return vec![Effect::HideDialog, Effect::LoadModels];
+            }
+            CloseDialog => {
+                if matches!(self.view.phase, Phase::Recovery | Phase::Error) {
+                    self.view.recognized_text.clear();
+                    if self.model_ready {
+                        self.idle();
+                    } else {
+                        self.view.phase = Phase::Error;
+                        self.view.status =
+                            "Модели недоступны. Перезапустите модели через меню.".into();
+                    }
+                }
+                return vec![Effect::HideDialog, Effect::ShowSettings];
+            }
+            Quit => {
+                if self.busy() || self.view.port_busy {
+                    return self.error(
+                        "Giga Dictation",
+                        "Дождитесь завершения операции или отмените запись.",
+                    );
+                }
+                return vec![Effect::Quit];
+            }
+            _ => {}
+        }
+        vec![]
+    }
+    fn busy(&self) -> bool {
+        matches!(
+            self.view.phase,
+            Phase::Recording | Phase::Processing | Phase::Pasting
+        )
+    }
+    fn idle(&mut self) {
+        self.view.phase = Phase::Idle;
+        self.view.status = format!("Готово · {}", self.device);
+    }
+    fn error(&mut self, title: &str, text: &str) -> Vec<Effect> {
+        self.view.error_title = title.into();
+        self.view.error_text = text.into();
+        vec![Effect::ShowError]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ready() -> Controller {
+        let mut app = Controller::new(Settings::default());
+        app.dispatch(Command::Loaded("CPU".into()));
+        app
+    }
+    #[test]
+    fn waits_for_real_models_instead_of_claiming_ready() {
+        let mut app = Controller::new(Settings::default());
+        assert_eq!(app.view.phase, Phase::Loading);
+        assert!(!app.view.status.contains("UI-демо"));
+        assert_eq!(app.dispatch(Command::Toggle), vec![Effect::ShowError]);
+    }
+    #[test]
+    fn recording_can_be_cancelled_but_processing_cannot() {
+        let mut app = ready();
+        assert_eq!(app.dispatch(Command::Toggle), vec![Effect::StartRecording]);
+        assert_eq!(app.view.phase, Phase::Recording);
+        app.dispatch(Command::Cancel);
+        assert_eq!(app.view.phase, Phase::Idle);
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::Toggle);
+        assert_eq!(app.view.phase, Phase::Processing);
+        assert!(app.dispatch(Command::Cancel).is_empty());
+        assert_eq!(
+            app.dispatch(Command::Recognized("реальная речь".into())),
+            vec![Effect::PasteText]
+        );
+        app.dispatch(Command::PasteFailed("Поле закрыто".into()));
+        assert_eq!(app.view.phase, Phase::Recovery);
+        assert_eq!(app.view.recognized_text, "реальная речь");
+    }
+    #[test]
+    fn failed_registration_never_changes_saved_settings() {
+        let mut app = ready();
+        let original = app.view.settings.clone();
+        app.dispatch(Command::Capture(false, Shortcut::parse("Ctrl+F8").unwrap()));
+        let effects = app.dispatch(Command::Save(false));
+        assert!(matches!(effects.as_slice(), [Effect::ApplySettings(_)]));
+        app.dispatch(Command::SettingsFailed("Занято".into()));
+        assert_eq!(app.view.settings, original);
+    }
+    #[test]
+    fn conflicting_shortcuts_do_not_modify_saved_settings() {
+        let mut app = ready();
+        let original = app.view.settings.recording.clone();
+        app.dispatch(Command::Capture(false, app.view.settings.port.clone()));
+        assert_eq!(app.dispatch(Command::Save(false)), vec![Effect::ShowError]);
+        assert_eq!(app.view.settings.recording, original);
+    }
+    #[test]
+    fn port_jobs_are_not_started_twice_or_for_invalid_input() {
+        let mut app = ready();
+        assert!(app.dispatch(Command::Port("0".into())).is_empty());
+        assert_eq!(
+            app.dispatch(Command::Port("3000".into())),
+            vec![Effect::ReleasePort(3000)]
+        );
+        assert!(app.dispatch(Command::Port("3001".into())).is_empty());
+        assert_eq!(app.dispatch(Command::Quit), vec![Effect::ShowError]);
+        app.dispatch(Command::PortFinished("Свободен".into()));
+        assert_eq!(app.dispatch(Command::Quit), vec![Effect::Quit]);
+    }
+    #[test]
+    fn process_and_port_operations_share_one_busy_guard() {
+        let mut app = ready();
+        assert!(app.dispatch(Command::Process("*.exe".into())).is_empty());
+        assert!(!app.view.port_busy);
+        assert_eq!(
+            app.dispatch(Command::Process("NOTEPAD".into())),
+            vec![Effect::StopProcess("notepad.exe".into())]
+        );
+        assert!(app.dispatch(Command::Port("3000".into())).is_empty());
+        assert!(
+            app.dispatch(Command::Process("other.exe".into()))
+                .is_empty()
+        );
+        app.dispatch(Command::PortFinished("Готово".into()));
+        assert!(!app.view.port_busy);
+    }
+    #[test]
+    fn searching_and_receiving_suggestions_never_starts_termination() {
+        let mut app = ready();
+        assert_eq!(
+            app.dispatch(Command::SearchProcesses("chr".into())),
+            vec![Effect::SearchProcesses("chr".into())]
+        );
+        let items = Ok(vec![ProcessSuggestion {
+            name: "chrome.exe".into(),
+            instances: 3,
+        }]);
+        assert_eq!(
+            app.dispatch(Command::ProcessSuggestions {
+                query: "chr".into(),
+                items: items.clone()
+            }),
+            vec![Effect::UpdateSuggestions {
+                query: "chr".into(),
+                items
+            }]
+        );
+        assert!(!app.view.port_busy);
+    }
+    #[test]
+    fn empty_transcript_is_not_pasted() {
+        let mut app = ready();
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::Toggle);
+        assert_eq!(
+            app.dispatch(Command::Recognized(" ".into())),
+            vec![Effect::HideOverlay, Effect::ShowError]
+        );
+        assert!(app.view.recognized_text.is_empty());
+    }
+    #[test]
+    fn model_failure_keeps_an_already_recognized_result() {
+        let mut app = ready();
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::Recognized("Сохранённый результат".into()));
+        app.dispatch(Command::Failed {
+            message: "Процесс остановлен".into(),
+            model: true,
+        });
+        assert_eq!(app.view.phase, Phase::Recovery);
+        assert_eq!(app.view.recognized_text, "Сохранённый результат");
+    }
+}
