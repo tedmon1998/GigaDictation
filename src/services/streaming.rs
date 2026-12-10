@@ -62,6 +62,19 @@ impl Packetizer {
 mod tests {
     use super::*;
     #[test]
+    fn paused_insertion_retains_all_partials_and_final_tail() {
+        let mut text = Transcript::default();
+        text.update("Уже введено").unwrap();
+        text.acknowledge();
+        text.update("Уже введено, пока открыто окно").unwrap();
+        text.update("Уже введено, пока открыто окно, и последние слова")
+            .unwrap();
+        assert_eq!(text.pending(), ", пока открыто окно, и последние слова");
+        text.acknowledge();
+        assert!(text.pending().is_empty());
+    }
+
+    #[test]
     fn live_unicode_suffixes_and_identical_final_never_duplicate_text() {
         let mut text = Transcript::default();
         text.update("Привет 🌍").unwrap();

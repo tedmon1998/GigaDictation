@@ -94,6 +94,15 @@ impl Target {
             })
         }
     }
+    pub fn exists(&self) -> bool {
+        unsafe {
+            let mut process = 0;
+            IsWindow(self.root) != 0
+                && IsWindow(self.focus) != 0
+                && GetWindowThreadProcessId(self.root, &mut process) != 0
+                && process == self.process
+        }
+    }
     pub fn matches(&self) -> bool {
         unsafe {
             let mut process = 0;

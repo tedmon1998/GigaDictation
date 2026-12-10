@@ -99,6 +99,38 @@ impl Default for Context {
         }
     }
 }
+// The hook runs on the UI thread; posting wakes the message loop to dispatch Finish.
+unsafe extern "system" fn dictation_keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let key = &*(lp as *const KBDLLHOOKSTRUCT);
+            if key.vkCode == VK_RETURN as u32 && key.flags & LLKHF_INJECTED == 0 {
+                let active = matches!(
+                    context().phase,
+                    Some(Phase::Recording | Phase::Processing | Phase::Pasting)
+                );
+                let held = ENTER_HELD.with(|held| held.get());
+                if active || held {
+                    if wp == WM_KEYDOWN as usize || wp == WM_SYSKEYDOWN as usize {
+                        if !held && context().phase == Some(Phase::Recording) {
+                            enqueue(Command::Finish);
+                            PostMessageW(context().main, WM_NULL, 0, 0);
+                        }
+                        ENTER_HELD.with(|held| held.set(true));
+                    } else if wp == WM_KEYUP as usize || wp == WM_SYSKEYUP as usize {
+                        ENTER_HELD.with(|held| held.set(false));
+                    }
+                    return 1;
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), code, wp, lp)
+    }
+}
+thread_local! {
+    static ENTER_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 thread_local! {
     static CONTEXT: RefCell<Context> = RefCell::new(Context::default());
     static COMMANDS: RefCell<VecDeque<Command>> = const { RefCell::new(VecDeque::new()) };
@@ -1547,6 +1579,18 @@ pub fn run() -> Result<(), String> {
         }
         tray(NIM_ADD);
         show(context().main);
+        let keyboard_hook = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(dictation_keyboard),
+            GetModuleHandleW(null()),
+            0,
+        );
+        if keyboard_hook.is_null() {
+            return Err(format!(
+                "Не удалось включить завершение по Enter: {}",
+                GetLastError()
+            ));
+        }
         let mut msg: MSG = zeroed();
         let mut running = true;
         while running && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -1580,6 +1624,7 @@ pub fn run() -> Result<(), String> {
                 }
             }
         }
+        UnhookWindowsHookEx(keyboard_hook);
         drop(runtime);
         tray(NIM_DELETE);
         UnregisterHotKey(context().main, 1);

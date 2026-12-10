@@ -22,6 +22,7 @@ pub enum Command {
     SettingsSaved(Settings),
     SettingsFailed(String),
     Toggle,
+    Finish,
     Cancel,
     RecordingStarted(bool),
     AudioFinished,
@@ -172,6 +173,11 @@ impl Controller {
                 }
                 _ => {}
             },
+            Finish if self.view.phase == Phase::Recording => {
+                self.view.phase = Phase::Processing;
+                self.view.status = "Дописываем последние слова…".into();
+                return vec![Effect::FinishRecording];
+            }
             RecordingStarted(clipboard_only) if self.view.phase == Phase::Recording => {
                 self.view.clipboard_only = clipboard_only;
                 self.view.status = if clipboard_only {
@@ -408,6 +414,28 @@ mod tests {
         app
     }
     #[test]
+    fn finish_waits_for_final_recognition_and_does_not_restart() {
+        let mut app = Controller::new(Settings::default());
+        app.dispatch(Command::Loaded("CPU".into()));
+        app.dispatch(Command::Toggle);
+        assert_eq!(app.dispatch(Command::Finish), vec![Effect::FinishRecording]);
+        assert_eq!(app.view.phase, Phase::Processing);
+        assert!(app.dispatch(Command::Finish).is_empty());
+        assert_eq!(
+            app.dispatch(Command::AudioFinished),
+            vec![Effect::FinishStream]
+        );
+        app.dispatch(Command::Partial("Начало".into()));
+        assert_eq!(app.view.phase, Phase::Processing);
+        assert_eq!(
+            app.dispatch(Command::Recognized("Начало и конец".into())),
+            vec![Effect::PasteText]
+        );
+        assert_eq!(app.view.recognized_text, "Начало и конец");
+        assert_eq!(app.view.phase, Phase::Pasting);
+    }
+
+    #[test]
     fn no_field_records_without_live_input_and_copies_the_complete_final_result() {
         let mut app = ready();
         assert_eq!(app.dispatch(Command::Toggle), vec![Effect::StartRecording]);
@@ -469,7 +497,7 @@ mod tests {
         assert_eq!(app.view.phase, Phase::Idle);
     }
     #[test]
-    fn losing_focus_preserves_live_text_for_manual_recovery_and_stops_capture() {
+    fn unrecoverable_paste_failure_preserves_remaining_text_and_stops_capture() {
         let mut app = ready();
         app.dispatch(Command::Toggle);
         app.dispatch(Command::Partial("Часть текста".into()));

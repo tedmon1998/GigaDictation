@@ -180,6 +180,19 @@ fn complete(id: u64, packets: &mut Packetizer, failed: bool, events: &Sender<Eve
 mod tests {
     use super::*;
     #[test]
+    fn finish_publishes_last_audio_before_finished_event() {
+        let (tx, rx) = unbounded();
+        let mut packets = Packetizer::new(16000);
+        assert!(packets.push(&[0.25; 123]).is_empty());
+        complete(7, &mut packets, false, &tx);
+        assert!(
+            matches!(rx.recv().unwrap(), Event::Chunk(7, samples) if samples == vec![0.25; 123])
+        );
+        assert!(matches!(rx.recv().unwrap(), Event::Finished(7)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     #[ignore = "opens the real default microphone for 300 ms"]
     fn microphone_captures_pcm_and_releases_device() {
         let audio = Audio::spawn();

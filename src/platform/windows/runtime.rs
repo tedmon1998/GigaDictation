@@ -293,6 +293,19 @@ impl Runtime {
             }
             return Err("Буфер обмена занят. Распознанный текст сохранён ниже — его можно скопировать вручную.".into());
         }
+        if let Some(target) = self.target.as_ref() {
+            if !target.exists() {
+                return Err(
+                    "Исходное окно закрыто. Невведённый текст сохранён для восстановления.".into(),
+                );
+            }
+            if !target.matches() && !self.transcript.pending().is_empty() {
+                // Keep recording and accumulating the suffix; never type into the popup.
+                self.paste.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(3);
+                return Ok(false);
+            }
+        }
+        let pending = self.paste.as_ref().unwrap();
         if target::modifiers_down() {
             if Instant::now() > pending.deadline {
                 return Err("Горячие клавиши не отпущены. Уже введённый текст сохранён; оставшийся можно скопировать ниже.".into());
@@ -302,7 +315,7 @@ impl Runtime {
         if !self.transcript.pending().is_empty() {
             let target = self.target.as_ref().ok_or("Исходное поле не найдено.")?;
             if !target.matches() {
-                return Err("Поле ввода изменилось. Запись остановлена. Ниже только ещё не введённый текст.".into());
+                return Ok(false);
             }
             target::type_text(self.transcript.pending())?;
             self.transcript.acknowledge();

@@ -1,4 +1,4 @@
-param([switch]$UseSystemTorch)
+﻿param([switch]$UseSystemTorch)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $pythonPath = Join-Path $projectRoot '.venv/Scripts/python.exe'
