@@ -166,11 +166,34 @@ pub fn type_text(text: &str) -> Result<(), String> {
 
 pub struct PendingPaste {
     pub deadline: Instant,
+    pub final_deadline: Option<Instant>,
+}
+impl PendingPaste {
+    pub fn final_wait_expired(&mut self, now: Instant) -> bool {
+        let deadline = self
+            .final_deadline
+            .get_or_insert(now + std::time::Duration::from_secs(3));
+        now >= *deadline
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::editable;
+    #[test]
+    fn final_wait_has_a_fixed_deadline_even_when_modifier_deadline_is_reset() {
+        let start = std::time::Instant::now();
+        let mut paste = super::PendingPaste {
+            deadline: start,
+            final_deadline: None,
+        };
+        assert!(!paste.final_wait_expired(start));
+        paste.deadline = start + std::time::Duration::from_secs(100);
+        assert!(!paste.final_wait_expired(start + std::time::Duration::from_secs(2)));
+        assert!(paste.final_wait_expired(start + std::time::Duration::from_secs(3)));
+        assert!(paste.final_wait_expired(start + std::time::Duration::from_secs(10)));
+    }
+
     #[test]
     fn focus_without_editability_is_not_a_typing_destination() {
         assert!(!editable(false, None, false)); // Desktop, button, ordinary window.

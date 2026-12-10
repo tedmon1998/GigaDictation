@@ -123,6 +123,7 @@ impl Runtime {
         if self.paste.is_none() {
             self.paste = Some(PendingPaste {
                 deadline: Instant::now() + Duration::from_secs(3),
+                final_deadline: None,
             });
         }
     }
@@ -300,7 +301,18 @@ impl Runtime {
                 );
             }
             if !target.matches() && !self.transcript.pending().is_empty() {
-                // Keep recording and accumulating the suffix; never type into the popup.
+                // Recording can outlast a popup, but final insertion must not wait forever.
+                if final_result {
+                    let pending = self.paste.as_mut().unwrap();
+                    if pending.final_deadline.is_none() {
+                        enqueue(Command::Progress(
+                            "Запись завершена. Ожидаем исходное поле (до 3 секунд)…".into(),
+                        ));
+                    }
+                    if pending.final_wait_expired(Instant::now()) {
+                        return Err("Запись и распознавание завершены, но исходное поле больше недоступно. Ниже сохранён только невведённый остаток — его можно скопировать вручную.".into());
+                    }
+                }
                 self.paste.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(3);
                 return Ok(false);
             }

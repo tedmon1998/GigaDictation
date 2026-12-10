@@ -255,6 +255,8 @@ impl Controller {
                 ) =>
             {
                 self.view.phase = Phase::Recovery;
+                self.view.status =
+                    "Диктовка завершена. Остаток текста сохранён для копирования.".into();
                 self.view.recovery_reason = reason;
                 self.view.recognized_text = remaining;
                 return vec![
@@ -413,6 +415,24 @@ mod tests {
         app.dispatch(Command::Loaded("CPU".into()));
         app
     }
+    #[test]
+    fn unavailable_final_target_hides_panel_and_preserves_only_remaining_text() {
+        let mut app = Controller::new(Settings::default());
+        app.dispatch(Command::Loaded("CPU".into()));
+        app.dispatch(Command::Toggle);
+        app.dispatch(Command::Finish);
+        app.dispatch(Command::Recognized("Введено и остаток".into()));
+        let effects = app.dispatch(Command::PasteFailed {
+            reason: "Поле недоступно".into(),
+            remaining: " и остаток".into(),
+        });
+        assert_eq!(app.view.phase, Phase::Recovery);
+        assert_eq!(app.view.recognized_text, " и остаток");
+        assert!(effects.contains(&Effect::HideOverlay));
+        assert!(effects.contains(&Effect::ShowRecovery));
+        assert!(app.view.status.contains("завершена"));
+    }
+
     #[test]
     fn finish_waits_for_final_recognition_and_does_not_restart() {
         let mut app = Controller::new(Settings::default());
