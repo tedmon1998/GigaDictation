@@ -150,7 +150,10 @@ fn log_command(command: &Command, phase: Phase) {
     let event = match command {
         Command::Failed { message, .. } => format!("failed: {message}"),
         Command::PasteFailed { reason, .. } => format!("paste_failed: {reason}"),
-        Command::Finish => "finish_enter".into(),
+        Command::Finish => "finish_requested".into(),
+        Command::Progress(message) if message.starts_with("Обработка отстаёт.") => {
+            "backpressure_finish".into()
+        }
         Command::Toggle => "toggle".into(),
         Command::Cancel => "cancel".into(),
         Command::RecordingStarted(_) => "recording_started".into(),

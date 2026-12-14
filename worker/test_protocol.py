@@ -41,6 +41,14 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(op=value["op"]), self.assertRaises(ValueError):
                 parse_request(value)
 
+    def test_compact_pcm_is_decoded_and_rejects_malformed_packets(self):
+        packet = parse_request({"op": "chunk", "id": 1, "pcm_s16le": "0000ff7f0180"})
+        self.assertAlmostEqual(float(packet["samples"][1]), 32767 / 32768)
+        self.assertAlmostEqual(float(packet["samples"][2]), -32767 / 32768)
+        for pcm in ["", "x000", "000", "00 0", "0000" * 192001]:
+            with self.subTest(pcm_length=len(pcm)), self.assertRaises(ValueError):
+                parse_request({"op": "chunk", "id": 1, "pcm_s16le": pcm})
+
     def test_invalid_requests_are_rejected(self):
         for value in [None, [], {}, {"op": "shell"},
                       {"op": "transcribe", "id": 1},

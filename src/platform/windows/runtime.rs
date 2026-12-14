@@ -5,7 +5,11 @@ use super::{
 use crate::{
     app::{Command, Controller},
     domain::{Phase, ProcessSuggestion},
-    services::{audio, inference::Inference, streaming::Transcript},
+    services::{
+        audio,
+        inference::{Inference, pcm_request},
+        streaming::Transcript,
+    },
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::time::{Duration, Instant};
@@ -19,6 +23,7 @@ pub struct Runtime {
     transcript: Transcript,
     stream: Option<u64>,
     paste: Option<PendingPaste>,
+    finishing_backlog: bool,
     port_tx: Sender<String>,
     port_events: Receiver<String>,
     suggestion_tx: Sender<(u64, String)>,
@@ -56,6 +61,7 @@ impl Runtime {
             transcript: Transcript::default(),
             stream: None,
             paste: None,
+            finishing_backlog: false,
             port_tx,
             port_events,
             suggestion_tx,
@@ -82,6 +88,7 @@ impl Runtime {
         self.job += 1;
         self.transcript = Transcript::default();
         self.paste = None;
+        self.finishing_backlog = false;
         let _ = self.audio.commands.send(audio::Command::Start(self.job));
     }
     pub fn finish(&mut self) {
@@ -100,7 +107,7 @@ impl Runtime {
     fn send_stream(&mut self, request: serde_json::Value) {
         if let Err(message) = self
             .inference
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| "Модели недоступны".to_string())
             .and_then(|worker| worker.send(request))
         {
@@ -149,7 +156,23 @@ impl Runtime {
                 enqueue(Command::ProcessSuggestions { query, items });
             }
         }
-        while let Ok(event) = self.audio.events.try_recv() {
+        if let Some(worker) = self.inference.as_mut()
+            && let Err(message) = worker.flush()
+        {
+            self.inference.take();
+            self.stream = None;
+            let _ = self.audio.commands.send(audio::Command::Cancel);
+            enqueue(Command::Failed {
+                message,
+                model: true,
+                inserted: self.transcript.inserted_len(),
+            });
+        }
+        // Bound each UI tick so Finish can stop capture before processing more queued audio.
+        for _ in 0..16 {
+            let Ok(event) = self.audio.events.try_recv() else {
+                break;
+            };
             match event {
                 audio::Event::Started(id, rate) if id == self.job => {
                     self.stream = Some(id);
@@ -159,7 +182,7 @@ impl Runtime {
                     enqueue(Command::RecordingStarted(self.target.is_none()));
                 }
                 audio::Event::Chunk(id, samples) if id == self.job && self.stream == Some(id) => {
-                    self.send_stream(serde_json::json!({"op":"chunk", "id":id, "samples":samples}));
+                    self.send_stream(pcm_request(id, &samples));
                 }
                 audio::Event::Finished(id) if id == self.job && self.stream == Some(id) => {
                     enqueue(Command::AudioFinished);
@@ -180,6 +203,19 @@ impl Runtime {
                 audio::Event::Level(level) => self.level = level,
                 _ => {}
             }
+        }
+        if controller.view.phase == Phase::Recording
+            && !self.finishing_backlog
+            && self
+                .inference
+                .as_ref()
+                .is_some_and(|worker| worker.backlog() >= 200)
+        {
+            self.finishing_backlog = true;
+            enqueue(Command::Finish);
+            enqueue(Command::Progress(
+                "Обработка отстаёт. Завершаем запись и распознаём весь накопленный звук…".into(),
+            ));
         }
         let events: Vec<_> = self
             .inference

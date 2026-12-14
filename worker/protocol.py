@@ -1,5 +1,6 @@
-"""Small, dependency-free contract for the Rust/model process boundary."""
+"""Validated contract for the Rust/model process boundary."""
 import math
+import numpy as np
 
 
 def result_text(result):
@@ -35,6 +36,18 @@ def parse_request(value):
         if type(rate) is not int or not 8000 <= rate <= 192000:
             raise ValueError("Unsupported microphone sample rate")
     elif op == "chunk":
+        pcm = value.get("pcm_s16le")
+        if pcm is not None:
+            if not isinstance(pcm, str) or not 0 < len(pcm) <= 192000 * 4 or len(pcm) % 4:
+                raise ValueError("Invalid PCM packet size")
+            try:
+                raw = bytes.fromhex(pcm)
+            except ValueError as error:
+                raise ValueError("Invalid PCM encoding") from error
+            if len(raw) * 2 != len(pcm):
+                raise ValueError("Invalid PCM encoding")
+            value["samples"] = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            return value
         samples = value.get("samples")
         if not isinstance(samples, list) or not 0 < len(samples) <= 192000:
             raise ValueError("A bounded audio packet is required")
