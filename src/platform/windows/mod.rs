@@ -71,6 +71,8 @@ struct Context {
     scale: f32,
     phase: Option<Phase>,
     started: Option<Instant>,
+    loading_started: Option<Instant>,
+    loading_second: Option<u64>,
     level: f32,
     anchor: Option<POINT>,
 }
@@ -94,6 +96,8 @@ impl Default for Context {
             scale: 1.0,
             phase: None,
             started: None,
+            loading_started: None,
+            loading_second: None,
             level: 0.0,
             anchor: None,
         }
@@ -141,6 +145,36 @@ thread_local! {
 fn context() -> Context {
     CONTEXT.with(|c| c.borrow().clone())
 }
+fn log_command(command: &Command, phase: Phase) {
+    use std::io::Write;
+    let event = match command {
+        Command::Failed { message, .. } => format!("failed: {message}"),
+        Command::PasteFailed { reason, .. } => format!("paste_failed: {reason}"),
+        Command::Finish => "finish_enter".into(),
+        Command::Toggle => "toggle".into(),
+        Command::Cancel => "cancel".into(),
+        Command::RecordingStarted(_) => "recording_started".into(),
+        Command::AudioFinished => "audio_finished".into(),
+        Command::Recognized(_) => "recognition_finished".into(),
+        Command::Loaded(device) => format!("models_ready: {device}"),
+        Command::Reload => "models_reload".into(),
+        _ => return,
+    };
+    let dir = storage::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("app.log"))
+    {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = writeln!(log, "unix={seconds} phase={phase:?} {event}");
+    }
+}
+
 fn enqueue(command: Command) {
     COMMANDS.with(|q| q.borrow_mut().push_back(command));
 }
@@ -336,7 +370,7 @@ unsafe fn window(title: &str, kind: isize, w: i32, h: i32, owner: HWND) -> Resul
 
 unsafe fn create_ui() -> Result<(), String> {
     unsafe {
-        let main = window("Giga Dictation", MAIN_KIND, 450, 714, null_mut())?;
+        let main = window("Giga Dictation", MAIN_KIND, 450, 780, null_mut())?;
         CONTEXT.with(|c| c.borrow_mut().main = main);
         let title = label(main, 10, "Голосом — в текст", 30, 28, 390, 40, false);
         SendMessageW(title, WM_SETFONT, context().title as usize, 0);
@@ -392,9 +426,28 @@ unsafe fn create_ui() -> Result<(), String> {
             390,
             40,
         );
-        label(main, 15, "Загрузка моделей…", 30, 468, 390, 25, false);
-        label(main, 16, ui::HELP, 30, 504, 395, 137, true);
-        button(main, HIDE, "Свернуть в трей", 30, 647, 390, 40);
+        label(
+            main,
+            15,
+            "Подготовка Python и библиотек…",
+            30,
+            468,
+            390,
+            44,
+            false,
+        );
+        label(
+            main,
+            17,
+            "Прошло 0 с · подготовка к записи",
+            30,
+            516,
+            390,
+            24,
+            true,
+        );
+        label(main, 16, ui::HELP, 30, 570, 395, 137, true);
+        button(main, HIDE, "Свернуть в трей", 30, 713, 390, 40);
 
         let port = window("Порт и процессы", PORT_KIND, 390, 580, null_mut())?;
         CONTEXT.with(|c| c.borrow_mut().port = port);
@@ -782,7 +835,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 return 0;
             }
-            WM_TIMER if kind == MAIN_KIND => return 0,
+            WM_TIMER if kind == MAIN_KIND => {
+                let c = context();
+                if c.phase == Some(Phase::Loading) {
+                    let elapsed = c
+                        .loading_started
+                        .map(|t| t.elapsed().as_secs())
+                        .unwrap_or(0);
+                    if c.loading_second != Some(elapsed) {
+                        let hint = if elapsed >= 30 {
+                            "первый запуск может занять несколько минут"
+                        } else {
+                            "подготовка к записи"
+                        };
+                        set_text(c.main, 17, &format!("Прошло {elapsed} с · {hint}"));
+                        CONTEXT.with(|c| c.borrow_mut().loading_second = Some(elapsed));
+                    }
+                    let bar = rect(scaled(30), scaled(546), scaled(390), scaled(10));
+                    InvalidateRect(c.main, &bar, 0);
+                }
+                return 0;
+            }
             WM_HOTKEY => {
                 if IsWindowVisible(context().error) != 0 || IsWindowVisible(context().result) != 0 {
                     return 0;
@@ -904,6 +977,32 @@ unsafe fn paint_window(hwnd: HWND, kind: isize) {
         }
         FillRect(dc, &area, context().background);
         match kind {
+            MAIN_KIND if context().phase == Some(Phase::Loading) => {
+                let elapsed = context()
+                    .loading_started
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                rounded(
+                    dc,
+                    rect(scaled(30), scaled(546), scaled(390), scaled(10)),
+                    ui::FIELD,
+                    ui::FIELD,
+                    scaled(10),
+                );
+                let offset = ((elapsed * 0.6).sin() * 0.5 + 0.5) * 300.0;
+                rounded(
+                    dc,
+                    rect(
+                        scaled(30 + offset as i32),
+                        scaled(546),
+                        scaled(90),
+                        scaled(10),
+                    ),
+                    0x9985f5,
+                    0x9985f5,
+                    scaled(10),
+                );
+            }
             PORT_KIND => {
                 rounded(
                     dc,
@@ -1367,12 +1466,33 @@ unsafe fn show_overlay() {
 unsafe fn publish(controller: &Controller) {
     unsafe {
         CURRENT.with(|v| *v.borrow_mut() = Some(controller.view.clone()));
-        CONTEXT.with(|c| c.borrow_mut().phase = Some(controller.view.phase));
+        CONTEXT.with(|c| {
+            let mut c = c.borrow_mut();
+            if controller.view.phase == Phase::Loading && c.loading_started.is_none() {
+                c.loading_started = Some(Instant::now());
+                c.loading_second = None;
+            } else if controller.view.phase != Phase::Loading {
+                c.loading_started = None;
+                c.loading_second = None;
+            }
+            c.phase = Some(controller.view.phase);
+        });
         let c = context();
         let v = &controller.view;
         set_text(c.main, REC_KEY, &v.draft_recording.label());
         set_text(c.main, PORT_KEY, &v.draft_port.label());
         set_text(c.main, 15, &v.status);
+        if v.phase != Phase::Loading {
+            set_text(
+                c.main,
+                17,
+                if v.phase == Phase::Idle {
+                    "Модели загружены · можно диктовать"
+                } else {
+                    ""
+                },
+            );
+        }
         set_text(c.port, 21, &v.port_status);
         set_text(c.result, 30, &v.recovery_reason);
         set_text(c.result, 302, &v.recognized_text.replace('\n', "\r\n"));
@@ -1611,6 +1731,7 @@ pub fn run() -> Result<(), String> {
                 let Some(command) = command else {
                     break;
                 };
+                log_command(&command, controller.view.phase);
                 let effects = controller.dispatch(command);
                 publish(&controller);
                 for action in effects {

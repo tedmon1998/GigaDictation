@@ -294,28 +294,24 @@ impl Runtime {
             }
             return Err("Буфер обмена занят. Распознанный текст сохранён ниже — его можно скопировать вручную.".into());
         }
-        if let Some(target) = self.target.as_ref() {
-            if !target.exists() {
-                return Err(
-                    "Исходное окно закрыто. Невведённый текст сохранён для восстановления.".into(),
-                );
-            }
-            if !target.matches() && !self.transcript.pending().is_empty() {
-                // Recording can outlast a popup, but final insertion must not wait forever.
-                if final_result {
-                    let pending = self.paste.as_mut().unwrap();
-                    if pending.final_deadline.is_none() {
-                        enqueue(Command::Progress(
-                            "Запись завершена. Ожидаем исходное поле (до 3 секунд)…".into(),
-                        ));
-                    }
-                    if pending.final_wait_expired(Instant::now()) {
-                        return Err("Запись и распознавание завершены, но исходное поле больше недоступно. Ниже сохранён только невведённый остаток — его можно скопировать вручную.".into());
-                    }
+        if let Some(target) = self.target.as_ref()
+            && (!target.exists() || !target.matches())
+            && !self.transcript.pending().is_empty()
+        {
+            // Recording can outlast a popup, but final insertion must not wait forever.
+            if final_result {
+                let pending = self.paste.as_mut().unwrap();
+                if pending.final_deadline.is_none() {
+                    enqueue(Command::Progress(
+                        "Запись завершена. Ожидаем исходное поле (до 3 секунд)…".into(),
+                    ));
                 }
-                self.paste.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(3);
-                return Ok(false);
+                if pending.final_wait_expired(Instant::now()) {
+                    return Err("Запись и распознавание завершены, но исходное поле больше недоступно. Ниже сохранён только невведённый остаток — его можно скопировать вручную.".into());
+                }
             }
+            self.paste.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(3);
+            return Ok(false);
         }
         let pending = self.paste.as_ref().unwrap();
         if target::modifiers_down() {

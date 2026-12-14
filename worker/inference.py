@@ -36,9 +36,9 @@ class Pipeline:
         self.voxlock_package = voxlock
         self.device = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
         torch.set_num_threads(min(8, os.cpu_count() or 4))
-        emit("progress", message="Загрузка VoxLock…")
+        emit("progress", message="Загрузка VoxLock (1/2)…")
         self.isolator = voxlock.VoxLock(precision="int8", threads=1)
-        emit("progress", message="Загрузка GigaAM-v4 RNNT…")
+        emit("progress", message="Загрузка GigaAM-v4 RNNT (2/2)…")
         self.recognizer = gigaam.load_model(
             "v4_rnnt", device=self.device, download_root=str(cache_dir / "gigaam"),
             streaming=True, future_context_ms=160,

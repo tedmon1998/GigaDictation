@@ -100,7 +100,7 @@ impl Controller {
                 draft_port: settings.port.clone(),
                 settings,
                 phase: Phase::Loading,
-                status: "Загрузка VoxLock + GigaAM-v4 RNNT…".into(),
+                status: "Подготовка Python и библиотек…".into(),
                 port_status: "Если прав недостаточно, Windows запросит\nразрешение администратора."
                     .into(),
                 port_busy: false,
@@ -166,10 +166,7 @@ impl Controller {
                     return vec![Effect::FinishRecording];
                 }
                 Phase::Loading => {
-                    return self.error(
-                        "Giga Dictation",
-                        "Модели ещё загружаются. Дождитесь статуса «Готово».",
-                    );
+                    return vec![Effect::ShowSettings];
                 }
                 _ => {}
             },
@@ -350,7 +347,8 @@ impl Controller {
                     effects.push(Effect::ShowSettings);
                 } else {
                     self.view.phase = Phase::Loading;
-                    self.view.status = "Перезапуск моделей…".into();
+                    self.view.status = "Подготовка Python и библиотек…".into();
+                    effects.push(Effect::ShowSettings);
                     effects.push(Effect::LoadModels);
                 }
                 return effects;
@@ -361,8 +359,8 @@ impl Controller {
                 }
                 self.model_ready = false;
                 self.view.phase = Phase::Loading;
-                self.view.status = "Перезапуск моделей…".into();
-                return vec![Effect::HideDialog, Effect::LoadModels];
+                self.view.status = "Подготовка Python и библиотек…".into();
+                return vec![Effect::HideDialog, Effect::ShowSettings, Effect::LoadModels];
             }
             CloseDialog => {
                 if matches!(self.view.phase, Phase::Recovery | Phase::Error) {
@@ -415,6 +413,17 @@ mod tests {
         app.dispatch(Command::Loaded("CPU".into()));
         app
     }
+    #[test]
+    fn starting_while_loading_shows_progress_without_error_or_capture() {
+        let mut app = Controller::new(Settings::default());
+        assert_eq!(app.dispatch(Command::Toggle), vec![Effect::ShowSettings]);
+        assert_eq!(app.view.phase, Phase::Loading);
+        app.dispatch(Command::Progress("Загрузка VoxLock (1/2)…".into()));
+        assert_eq!(app.view.status, "Загрузка VoxLock (1/2)…");
+        app.dispatch(Command::Loaded("CPU".into()));
+        assert_eq!(app.view.phase, Phase::Idle);
+    }
+
     #[test]
     fn unavailable_final_target_hides_panel_and_preserves_only_remaining_text() {
         let mut app = Controller::new(Settings::default());
@@ -494,7 +503,7 @@ mod tests {
         let mut app = Controller::new(Settings::default());
         assert_eq!(app.view.phase, Phase::Loading);
         assert!(!app.view.status.contains("UI-демо"));
-        assert_eq!(app.dispatch(Command::Toggle), vec![Effect::ShowError]);
+        assert_eq!(app.dispatch(Command::Toggle), vec![Effect::ShowSettings]);
     }
     #[test]
     fn partial_transcript_is_inserted_while_microphone_keeps_recording() {
