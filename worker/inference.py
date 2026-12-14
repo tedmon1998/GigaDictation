@@ -126,6 +126,9 @@ def main():
                              "text": pipeline.transcribe(request["path"], request_id)}
                 else:
                     event = streams.handle(request)
+            if request["op"] == "chunk" and streams.session is not None:
+                emit("processed", id=request_id,
+                     seconds=streams.session.input_samples / streams.session.rate)
             if event is not None:
                 emit(event.pop("event"), **event)
         except Exception as error:

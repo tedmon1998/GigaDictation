@@ -955,6 +955,12 @@ unsafe fn on_action(id: i32) {
 unsafe fn render_overlay(hwnd: HWND) {
     unsafe {
         let c = context();
+        let caption = CURRENT.with(|v| {
+            v.borrow()
+                .as_ref()
+                .map(|v| v.status.clone())
+                .unwrap_or_default()
+        });
         ui::surface::recording_panel(
             hwnd,
             ui::surface::PanelLayout::at_dpi(c.overlay_dpi),
@@ -963,6 +969,7 @@ unsafe fn render_overlay(hwnd: HWND) {
                 .unwrap_or_default(),
             c.level,
             matches!(c.phase, Some(Phase::Processing | Phase::Pasting)),
+            &caption,
         );
     }
 }

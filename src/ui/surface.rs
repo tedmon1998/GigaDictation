@@ -123,9 +123,9 @@ pub unsafe fn app_icon(size: i32) -> HICON {
     }
 }
 
-pub const WIDTH: i32 = 196;
-pub const HEIGHT: i32 = 44;
-pub const CANCEL_X: i32 = 160;
+pub const WIDTH: i32 = 280;
+pub const HEIGHT: i32 = 68;
+pub const CANCEL_X: i32 = 244;
 
 pub struct PanelLayout {
     dpi: u32,
@@ -156,6 +156,7 @@ pub unsafe fn recording_panel(
     elapsed: f32,
     level: f32,
     busy: bool,
+    caption: &str,
 ) {
     unsafe {
         let scale = layout.scale();
@@ -196,7 +197,7 @@ pub unsafe fn recording_panel(
             let bar = s((5.0 + 23.0 * pulse.clamp(0.0, 1.0)).round());
             rounded(
                 high.dc,
-                rect(s(49.0 + i as f32 * 6.0), (h * AA - bar) / 2, s(3.0), bar),
+                rect(s(49.0 + i as f32 * 6.0), (s(44.0) - bar) / 2, s(3.0), bar),
                 if busy { 0xa999f5 } else { 0xe59aaf },
                 if busy { 0xa999f5 } else { 0xe59aaf },
                 s(3.0),
@@ -204,15 +205,11 @@ pub unsafe fn recording_panel(
         }
         let face = font(s(13.0), FW_MEDIUM);
         let seconds = elapsed as u32;
-        let timer = if busy {
-            "…".to_owned()
-        } else {
-            format!("{:02}:{:02}", seconds / 60, seconds % 60)
-        };
+        let timer = format!("{:02}:{:02}", seconds / 60, seconds % 60);
         text(
             high.dc,
             &timer,
-            rect(s(98.0), 0, s(48.0), h * AA),
+            rect(s(98.0), 0, s(120.0), s(44.0)),
             face,
             0xe9ebf5,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -221,23 +218,29 @@ pub unsafe fn recording_panel(
         // A stop square communicates that the recording is already running.
         rounded(
             high.dc,
-            rect(s(146.0), s(18.0), s(8.0), s(8.0)),
+            rect(s(230.0), s(18.0), s(8.0), s(8.0)),
             if busy { 0x70798f } else { 0xff8a9b },
             if busy { 0x70798f } else { 0xff8a9b },
             s(2.0),
         );
-        let pen = CreatePen(
-            PS_SOLID,
-            s(1.5).max(1),
-            color(if busy { 0x626c83 } else { 0xc3cadb }),
-        );
+        let pen = CreatePen(PS_SOLID, s(1.5).max(1), color(0xc3cadb));
         let previous = SelectObject(high.dc, pen);
-        for (x1, y1, x2, y2) in [(174., 17., 184., 27.), (184., 17., 174., 27.)] {
+        for (x1, y1, x2, y2) in [(258., 17., 268., 27.), (268., 17., 258., 27.)] {
             MoveToEx(high.dc, s(x1), s(y1), null_mut());
             LineTo(high.dc, s(x2), s(y2));
         }
         SelectObject(high.dc, previous);
         DeleteObject(pen);
+        let caption_font = font(s(11.0), FW_NORMAL);
+        text(
+            high.dc,
+            caption,
+            rect(s(10.0), s(43.0), s(260.0), s(21.0)),
+            caption_font,
+            0xc8ccda,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        DeleteObject(caption_font);
         let Some(low) = high.resolve() else {
             return;
         };
@@ -270,11 +273,11 @@ mod tests {
     fn monitor_dpi_keeps_stop_and_cancel_hit_targets_aligned_with_the_panel() {
         let standard = PanelLayout::at_dpi(96);
         let doubled = PanelLayout::at_dpi(192);
-        assert_eq!(standard.size(), (196, 44));
-        assert_eq!(doubled.size(), (392, 88));
-        assert!(standard.cancel_hit(175));
+        assert_eq!(standard.size(), (280, 68));
+        assert_eq!(doubled.size(), (560, 136));
+        assert!(standard.cancel_hit(258));
         assert!(!doubled.cancel_hit(300));
-        assert!(doubled.cancel_hit(350));
-        assert_eq!(PanelLayout::at_dpi(0).size(), (196, 44));
+        assert!(doubled.cancel_hit(520));
+        assert_eq!(PanelLayout::at_dpi(0).size(), (280, 68));
     }
 }

@@ -24,6 +24,11 @@ pub struct Runtime {
     stream: Option<u64>,
     paste: Option<PendingPaste>,
     finishing_backlog: bool,
+    input_seconds: f64,
+    processed_seconds: f64,
+    sample_rate: u32,
+    processing_started: Option<Instant>,
+    progress_tick: Option<u64>,
     port_tx: Sender<String>,
     port_events: Receiver<String>,
     suggestion_tx: Sender<(u64, String)>,
@@ -62,6 +67,11 @@ impl Runtime {
             stream: None,
             paste: None,
             finishing_backlog: false,
+            input_seconds: 0.0,
+            processed_seconds: 0.0,
+            sample_rate: 16000,
+            processing_started: None,
+            progress_tick: None,
             port_tx,
             port_events,
             suggestion_tx,
@@ -89,9 +99,14 @@ impl Runtime {
         self.transcript = Transcript::default();
         self.paste = None;
         self.finishing_backlog = false;
+        self.input_seconds = 0.0;
+        self.processed_seconds = 0.0;
+        self.processing_started = None;
+        self.progress_tick = None;
         let _ = self.audio.commands.send(audio::Command::Start(self.job));
     }
     pub fn finish(&mut self) {
+        self.processing_started = Some(Instant::now());
         let _ = self.audio.commands.send(audio::Command::Finish);
     }
     pub fn cancel(&mut self) {
@@ -175,6 +190,7 @@ impl Runtime {
             };
             match event {
                 audio::Event::Started(id, rate) if id == self.job => {
+                    self.sample_rate = rate;
                     self.stream = Some(id);
                     self.send_stream(
                         serde_json::json!({"op":"start", "id":id, "sample_rate":rate}),
@@ -182,9 +198,11 @@ impl Runtime {
                     enqueue(Command::RecordingStarted(self.target.is_none()));
                 }
                 audio::Event::Chunk(id, samples) if id == self.job && self.stream == Some(id) => {
+                    self.input_seconds += samples.len() as f64 / self.sample_rate as f64;
                     self.send_stream(pcm_request(id, &samples));
                 }
                 audio::Event::Finished(id) if id == self.job && self.stream == Some(id) => {
+                    self.processing_started.get_or_insert_with(Instant::now);
                     enqueue(Command::AudioFinished);
                 }
                 audio::Event::Failed(id, message)
@@ -253,6 +271,9 @@ impl Runtime {
                         event["text"].as_str().unwrap_or_default().into(),
                     ));
                 }
+                Some("processed") if id == Some(self.job) => {
+                    self.processed_seconds = event["seconds"].as_f64().unwrap_or(0.0);
+                }
                 Some("result") if id == Some(self.job) => {
                     self.stream = None;
                     enqueue(Command::Recognized(
@@ -276,6 +297,21 @@ impl Runtime {
                     });
                 }
                 _ => {}
+            }
+        }
+        if controller.view.phase == Phase::Processing && self.stream == Some(self.job) {
+            let elapsed = self
+                .processing_started
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                .as_secs();
+            if self.progress_tick != Some(elapsed) {
+                self.progress_tick = Some(elapsed);
+                enqueue(Command::Progress(format!(
+                    "Распознаём {:.0}/{:.0} с · ожидание {elapsed} с",
+                    self.processed_seconds.min(self.input_seconds),
+                    self.input_seconds
+                )));
             }
         }
         while let Ok(message) = self.port_events.try_recv() {

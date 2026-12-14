@@ -189,6 +189,17 @@ impl Controller {
                 self.idle();
                 return vec![Effect::CancelRecording, Effect::HideOverlay];
             }
+            Cancel if matches!(self.view.phase, Phase::Processing | Phase::Pasting) => {
+                self.model_ready = false;
+                self.view.phase = Phase::Loading;
+                self.view.status = "Диктовка отменена. Подготовка моделей…".into();
+                return vec![
+                    Effect::CancelRecording,
+                    Effect::HideOverlay,
+                    Effect::LoadModels,
+                    Effect::ShowSettings,
+                ];
+            }
             AudioFinished if matches!(self.view.phase, Phase::Recording | Phase::Processing) => {
                 self.view.phase = Phase::Processing;
                 self.view.status = "Дописываем последние слова…".into();
@@ -539,26 +550,20 @@ mod tests {
         assert_eq!(app.view.recognized_text, "Часть текста");
     }
     #[test]
-    fn recording_can_be_cancelled_but_processing_cannot() {
+    fn cancel_during_processing_hides_panel_and_restarts_worker() {
         let mut app = ready();
-        assert_eq!(app.dispatch(Command::Toggle), vec![Effect::StartRecording]);
-        assert_eq!(app.view.phase, Phase::Recording);
-        app.dispatch(Command::Cancel);
-        assert_eq!(app.view.phase, Phase::Idle);
         app.dispatch(Command::Toggle);
         app.dispatch(Command::Toggle);
-        assert_eq!(app.view.phase, Phase::Processing);
-        assert!(app.dispatch(Command::Cancel).is_empty());
-        assert_eq!(
-            app.dispatch(Command::Recognized("реальная речь".into())),
-            vec![Effect::PasteText]
+        let effects = app.dispatch(Command::Cancel);
+        assert_eq!(app.view.phase, Phase::Loading);
+        assert!(effects.contains(&Effect::HideOverlay));
+        assert!(effects.contains(&Effect::LoadModels));
+        assert!(
+            app.dispatch(Command::Recognized("Поздний результат".into()))
+                .is_empty()
         );
-        app.dispatch(Command::PasteFailed {
-            reason: "Поле закрыто".into(),
-            remaining: "реальная речь".into(),
-        });
-        assert_eq!(app.view.phase, Phase::Recovery);
-        assert_eq!(app.view.recognized_text, "реальная речь");
+        app.dispatch(Command::Loaded("CPU".into()));
+        assert_eq!(app.view.phase, Phase::Idle);
     }
     #[test]
     fn failed_registration_never_changes_saved_settings() {

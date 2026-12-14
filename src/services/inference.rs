@@ -10,9 +10,60 @@ use std::{
 
 pub struct Inference {
     child: Child,
+    _job: WorkerJob,
     input: Sender<Value>,
     pending: VecDeque<Value>,
     pub events: Receiver<Value>,
+}
+
+// Closing the job terminates the venv redirector and its actual Python child.
+struct WorkerJob(windows_sys::Win32::Foundation::HANDLE);
+impl WorkerJob {
+    fn new() -> Result<Self, String> {
+        use windows_sys::Win32::{Foundation::*, System::JobObjects::*};
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(format!("CreateJobObject: {}", GetLastError()));
+            }
+            let job = Self(handle);
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const _,
+                std::mem::size_of_val(&limits) as u32,
+            ) == 0
+            {
+                return Err(format!("SetInformationJobObject: {}", GetLastError()));
+            }
+            Ok(job)
+        }
+    }
+    fn assign(&self, child: &Child) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            if windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+                self.0,
+                child.as_raw_handle(),
+            ) == 0
+            {
+                return Err(format!(
+                    "AssignProcessToJobObject: {}",
+                    windows_sys::Win32::Foundation::GetLastError()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for WorkerJob {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 impl Inference {
@@ -27,6 +78,7 @@ impl Inference {
         std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
         let stderr =
             std::fs::File::create(logs.join("inference.log")).map_err(|e| e.to_string())?;
+        let job = WorkerJob::new()?;
         let mut child = Command::new(python)
             .arg("-u")
             .arg(root.join("worker/inference.py"))
@@ -39,6 +91,11 @@ impl Inference {
             .stderr(stderr)
             .spawn()
             .map_err(|e| format!("Не удалось запустить модели: {e}"))?;
+        if let Err(error) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         let mut pipe = child.stdin.take().ok_or("Нет канала команд моделей")?;
         let output = child.stdout.take().ok_or("Нет канала событий моделей")?;
         let (tx, events) = unbounded();
@@ -67,6 +124,7 @@ impl Inference {
         });
         Ok(Self {
             child,
+            _job: job,
             input,
             pending: VecDeque::new(),
             events,
@@ -127,6 +185,9 @@ pub fn pcm_request(id: u64, samples: &[f32]) -> Value {
 
 impl Drop for Inference {
     fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self._job.0, 1);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -314,6 +375,63 @@ mod tests {
                 }
                 Some("error" | "exited") => panic!("{event}"),
                 _ => {}
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "loads models and checks cancellation terminates the real Python process tree"]
+    fn real_models_cancel_terminates_python_tree() {
+        use windows_sys::Win32::{
+            Foundation::*,
+            System::{JobObjects::*, Threading::*},
+        };
+        let mut worker = Inference::spawn().unwrap();
+        loop {
+            let event = next_event(&mut worker);
+            match event["event"].as_str() {
+                Some("ready") => break,
+                Some("error" | "exited") => panic!("{event}"),
+                _ => {}
+            }
+        }
+        worker
+            .send(json!({"op":"start", "id":99, "sample_rate":16000}))
+            .unwrap();
+        for _ in 0..100 {
+            worker.send(pcm_request(99, &[0.1; 4000])).unwrap();
+        }
+        unsafe {
+            let mut buffer = vec![0usize; 64];
+            let list = buffer.as_mut_ptr() as *mut JOBOBJECT_BASIC_PROCESS_ID_LIST;
+            assert_ne!(
+                QueryInformationJobObject(
+                    worker._job.0,
+                    JobObjectBasicProcessIdList,
+                    list as *mut _,
+                    (buffer.len() * std::mem::size_of::<usize>()) as u32,
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            let ids = std::slice::from_raw_parts(
+                (*list).ProcessIdList.as_ptr(),
+                (*list).NumberOfProcessIdsInList as usize,
+            )
+            .to_vec();
+            assert!(
+                ids.len() >= 2,
+                "Expected venv launcher and actual Python in job: {ids:?}"
+            );
+            let handles: Vec<_> = ids
+                .iter()
+                .map(|id| OpenProcess(0x00100000, 0, *id as u32))
+                .collect();
+            assert!(handles.iter().all(|h| !h.is_null()));
+            drop(worker);
+            for handle in handles {
+                assert_eq!(WaitForSingleObject(handle, 5000), WAIT_OBJECT_0);
+                CloseHandle(handle);
             }
         }
     }
